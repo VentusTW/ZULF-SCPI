@@ -212,6 +212,23 @@ def save_csv(path: Path, data: np.ndarray, sample_rate_hz: float, channels: tupl
     return path
 
 
+ADC_MAX = np.iinfo(np.uint16).max
+
+
+def compact(data: np.ndarray) -> np.ndarray:
+    """The same values in less memory, for keeping many transients: whole numbers from 0 to
+    65535 (raw ADC counts) as uint16 - a quarter of float64 - anything else as float32 -
+    half. Convert back with np.asarray(data, dtype=float) before arithmetic: uint16 wraps
+    around below 0."""
+    if data.dtype in (np.uint16, np.float32):
+        return data
+    if data.size and data.min() >= 0 and data.max() <= ADC_MAX:
+        counts = data.astype(np.uint16)
+        if np.array_equal(counts, data):
+            return counts
+    return data.astype(np.float32)
+
+
 def running_average(previous: np.ndarray | None, data: np.ndarray, count: int) -> np.ndarray:
     """The mean of count transients from the mean of the first count - 1 (previous) and the
     newest one (data), every one cut to the shortest length - without going through all of

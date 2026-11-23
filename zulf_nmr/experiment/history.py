@@ -10,6 +10,7 @@ import numpy as np
 
 from zulf_nmr.core.errors import english_error
 from zulf_nmr.experiment.parser import ConfigError, HardwareLimits, parse_experiment
+from zulf_nmr.experiment.runner import compact
 from zulf_nmr.experiment.schedule import QueueResult, ResultGroup, Transient
 from zulf_nmr.experiment.sequence import acquisition_window_ms
 
@@ -80,7 +81,7 @@ def _load_group(index: int, name: str, entry: dict, warnings: list[str]) -> Resu
             warnings.append(f"{path.name}: channels {file_channels} differ from {channels} - skipped")
             continue
         channels, rate = file_channels, rate or file_rate
-        transients.append(Transient(number, index, path, data))
+        transients.append(Transient(number, index, path, compact(data)))
     if not transients:
         raise ValueError("no transient file could be read")
 
@@ -112,7 +113,10 @@ def _load_group(index: int, name: str, entry: dict, warnings: list[str]) -> Resu
             average = None
     if average is None:
         n = min(len(t.data) for t in transients)
-        average = np.mean([t.data[:n] for t in transients], axis=0)
+        average = np.zeros((n, transients[0].data.shape[1]))
+        for transient in transients:
+            average += transient.data[:n]
+        average /= len(transients)
 
     return ResultGroup(
         name=name,

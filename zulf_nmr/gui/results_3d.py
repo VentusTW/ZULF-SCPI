@@ -467,7 +467,7 @@ class ThreeDView(ttk.Frame):
             values = data.reshape(-1, 1) if data.ndim == 1 else data
             if signal:
                 xs = self._start_s + np.arange(len(values)) / self._rate
-                ys = values[:, column]
+                ys = values[:, column].astype(float)
             else:
                 xs, amplitudes = spectrum(values, self._rate)
                 ys = amplitudes[:, column]

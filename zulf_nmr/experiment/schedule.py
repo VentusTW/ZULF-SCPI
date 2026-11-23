@@ -23,7 +23,7 @@ from zulf_nmr.experiment.parser import (
     HardwareLimits,
     load_experiment_config,
 )
-from zulf_nmr.experiment.runner import ExperimentAborted, ExperimentRunner, running_average, save_csv
+from zulf_nmr.experiment.runner import ExperimentAborted, ExperimentRunner, compact, running_average, save_csv
 from zulf_nmr.experiment.sequence import acquisition_window_ms
 from zulf_nmr.experiment.simulation import SIM_CHUNKS, SIM_TRANSIENT_S, choose_waves, simulate_transient
 from zulf_nmr.hardware.awg import AwgWaveform, load_awg_npz
@@ -362,7 +362,7 @@ class QueueRunner:
         folder = group.config_file.parent
         path = folder / f"{stamp}_{group.name}_transient_{number:03d}.{group.file_format}"
         self._writer.save(path, data, group.sample_rate_hz, group.channels)
-        transient = Transient(number, group.set_index, path, data)
+        transient = Transient(number, group.set_index, path, compact(data))
         group.transients.append(transient)
         group.average = running_average(group.average, data, len(group.transients))
         group.average_file = folder / f"{stamp}_{group.name}_average.{group.file_format}"

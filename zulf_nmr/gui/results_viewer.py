@@ -94,8 +94,8 @@ class TraceRow:
     everything again. Ctrl + wheel zooms either plot, Shift + wheel moves it along its
     axis; a zoomed spectrum stays zoomed while its range or data change. Drag on the time
     plot to choose the range of the spectrum; drag the selection to move it; a click (left,
-    without dragging, or right) removes it - the spectrum is then of the whole trace. The header names the trace; its +/- button
-    hides or shows the plots.
+    without dragging, or right) removes it - the spectrum is then of the whole trace. The
+    header names the trace; its +/- button hides or shows the plots.
     """
 
     def __init__(self, master: tk.Misc, sample_rate_hz: float, channels: tuple[int, ...], average: bool,
@@ -230,6 +230,7 @@ class TraceRow:
     def show(self, data: np.ndarray, title: str, live: bool = False) -> None:
         """Draw new data (a new trace, or an updated average); the selected range, the
         zoom and the cursors are kept. live: the trace is still growing."""
+        data = np.asarray(data, dtype=float)
         self.data, self.title, self.live = data.reshape(-1, 1) if data.ndim == 1 else data, title, live
         self._name.config(text=title.replace("\n", "  \u2014  "))
         if self.figure is None:
