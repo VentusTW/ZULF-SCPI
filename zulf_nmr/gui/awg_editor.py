@@ -15,12 +15,17 @@ from zulf_nmr.core.errors import english_error
 from zulf_nmr.hardware.awg import N_CHANNELS, RANGE_FULL_SCALE_A, AwgRange, AwgWaveform
 from zulf_nmr.hardware.awg_fit import fit_channel
 from zulf_nmr.hardware.awg_formula import (
+    ALIAS_WARNING_SHARE,
     ChannelFormula,
+    FormulaError,
     Segment,
     SourceData,
     build_waveform,
+    ideal_signal,
     open_for_editing,
     save_waveform,
+    segments_json,
+    share_above_nyquist,
 )
 from zulf_nmr.gui import theme, user_settings
 from zulf_nmr.gui.busy import busy
@@ -40,9 +45,9 @@ _KEYPAD = [
                  ["1", "2", "3", "-"],
                  ["0", ".", ",", "+"],
                  ["(", ")", "<", "C"]]),
-    ("Functions", [["sin", "cos", "tan"],
+    ("Functions", [["sin", "cos", "^"],
                    ["exp", "log", "abs"],
-                   ["^", "sqrt", "root"],
+                   ["sqrt", "root", ""],
                    ["min", "max", ""]]),
     ("Shapes", [["step", "pulse"],
                 ["ramp", "gauss"],
@@ -55,14 +60,14 @@ _KEYPAD = [
                         ["e", ""]]),
 ]
 _KEY_LABELS = {"<": "⌫"}
-_FUNCTIONS = {"sin", "cos", "tan", "exp", "log", "sqrt", "root", "abs", "min", "max",
+_FUNCTIONS = {"sin", "cos", "exp", "log", "sqrt", "root", "abs", "min", "max",
               "step", "pulse", "ramp", "gauss", "hann", "chirp", "data"}
 _KEY_NAMES = {
     "/": "divide", "*": "multiply", "-": "subtract (or minus)", "+": "add", "^": "power: 2^3 = 8",
     ".": "decimal point", ",": "separates the arguments of a function", "(": "opening bracket",
     ")": "closing bracket",
     "sin": "sin(x) - sine (x in radians)", "cos": "cos(x) - cosine (x in radians)",
-    "tan": "tan(x) - tangent (x in radians)", "exp": "exp(x) - exponential function, e to the power x",
+    "exp": "exp(x) - exponential function, e to the power x",
     "log": "log(x) - natural logarithm", "sqrt": "sqrt(x) - square root",
     "root": "root(x, n) - n-th root of x; an odd n also takes x < 0: root(-8, 3) = -2",
     "abs": "abs(x) - absolute value",
@@ -101,6 +106,17 @@ class _SegmentVars:
         return Segment(self.formula.get(), self.start.get(), self.stop.get())
 
 
+ORDER_FLASH_MS = 900
+
+
+def _ms(text: str) -> float | None:
+    """A time typed as a plain number of ms; None for an empty field or anything else."""
+    try:
+        return float(text.strip().replace(",", "."))
+    except ValueError:
+        return None
+
+
 class AwgEditorPanel(ttk.Frame):
     """Formulas for the 4 AWG channels, a live preview and Save as .npz.
 
@@ -121,7 +137,8 @@ class AwgEditorPanel(ttk.Frame):
         self._pending: str | None = None
         self._waveform: AwgWaveform | None = None
         self._pending_preview: str | None = None
-        self._drawn: AwgWaveform | None = None
+        self._drawn: tuple | None = None
+        self._aliasing: dict[int, float] = {}
         self._errors: list[str] = []
         self._source: SourceData | None = None
 
@@ -286,11 +303,17 @@ class AwgEditorPanel(ttk.Frame):
             theme.caption(frame, "t_start").grid(row=r, column=2, padx=(0, 4))
             start = ttk.Entry(frame, textvariable=vars_.start, width=8, font=theme.mono(10))
             start.grid(row=r, column=3)
-            Tooltip(start, "Start of the segment (ms); empty: where the previous segment stops")
+            Tooltip(start, "Start of the segment (ms), not before the end of the previous one; "
+                           "empty: where the previous segment stops")
+            vars_.start_entry = start
+            for event in ("<FocusOut>", "<Return>", "<KP_Enter>"):
+                start.bind(event, lambda _e, c=channel, n=r: self._keep_order(c, n), add="+")
             theme.caption(frame, "t_stop").grid(row=r, column=4, padx=(8, 4))
             stop = ttk.Entry(frame, textvariable=vars_.stop, width=8, font=theme.mono(10))
             stop.grid(row=r, column=5)
             Tooltip(stop, "End of the segment (ms); empty: where the next segment starts, or the end")
+            for event in ("<FocusOut>", "<Return>", "<KP_Enter>"):
+                stop.bind(event, lambda _e, c=channel, n=r + 1: self._keep_order(c, n), add="+")
             theme.caption(frame, "ms").grid(row=r, column=6, padx=(4, 6))
             remove = ttk.Button(frame, text="✕", style="Small.TButton", width=3,
                                 command=lambda c=channel, n=r: self._remove_segment(c, n))
@@ -312,6 +335,26 @@ class AwgEditorPanel(ttk.Frame):
         segments.append(Segment("", segments[-1].stop_ms.strip(), ""))
         self._set_segments(channel, segments)
         self._entries_of(self._channel_frames[channel])[-1].focus_set()
+
+    def _keep_order(self, channel: int, index: int) -> None:
+        """Segment index of a channel may not start before the previous one ends (its t_stop,
+        or its t_start when t_stop is empty): an earlier t_start is moved to that time and
+        its field flashes red."""
+        rows = self._segments[channel]
+        if not 0 < index < len(rows):
+            return
+        previous, row = rows[index - 1], rows[index]
+        end = _ms(previous.stop.get())
+        if end is None:
+            end = _ms(previous.start.get())
+        start = _ms(row.start.get())
+        if end is None or start is None or start >= end:
+            return
+        row.start.set(f"{end:g}")
+        entry = getattr(row, "start_entry", None)
+        if entry is not None and entry.winfo_exists():
+            entry.config(style="Error.TEntry")
+            self.after(ORDER_FLASH_MS, lambda: entry.winfo_exists() and entry.config(style="TEntry"))
 
     def _remove_segment(self, channel: int, index: int) -> None:
         segments = [v.segment() for v in self._segments[channel]]
@@ -380,15 +423,48 @@ class AwgEditorPanel(ttk.Frame):
             self._summary.set("fix the errors - the preview shows the last valid version", theme.DANGER)
 
     def _draw_preview(self) -> None:
+        """Draw the samples with the ideal signal over them and warn about aliasing."""
         self._pending_preview = None
         waveform = self._waveform
-        if waveform is None or _same_waveform(waveform, self._drawn):
+        if waveform is None:
             return
-        self._drawn = waveform
-        self._figure.clear()
-        self._figure.set_facecolor(plot_style.PANEL)
-        plot_awg(waveform, fig=self._figure, show_title=False)
-        self._canvas.draw_idle()
+        channels = self._channels()
+        key = (segments_json(channels), waveform.ranges, waveform.sample_rate_hz, waveform.n_samples,
+               id(self._source))
+        if key != self._drawn:
+            self._drawn = key
+            duration_ms = float(self._duration.get().replace(",", "."))
+            ideal = [self._ideal(i, channel, waveform.sample_rate_hz, duration_ms)
+                     for i, channel in enumerate(channels)]
+            self._aliasing = {
+                i: share for i, signal in enumerate(ideal) if signal is not None
+                and (share := share_above_nyquist(*signal, waveform.sample_rate_hz)) > ALIAS_WARNING_SHARE
+            }
+            self._figure.clear()
+            self._figure.set_facecolor(plot_style.PANEL)
+            plot_awg(waveform, fig=self._figure, show_title=False, ideal=ideal)
+            self._canvas.draw_idle()
+        self._show_aliasing(waveform)
+
+    def _ideal(self, index: int, channel: ChannelFormula, rate_hz: float, duration_ms: float):
+        if not self._has_formula(index):
+            return None
+        try:
+            return ideal_signal(channel, rate_hz, duration_ms, self._source)
+        except FormulaError:
+            return None
+
+    def _show_aliasing(self, waveform: AwgWaveform) -> None:
+        """Yellow warnings next to the channels; unlike errors they do not stop saving."""
+        for index, share in self._aliasing.items():
+            peak = abs(waveform.currents_A[:, index]).max() * 1000
+            self._status[index].config(
+                text=f"OK, peak {peak:.4g} mA - warning: aliasing, {share:.0%} of the signal energy is above "
+                     f"{waveform.sample_rate_hz / 2:g} Hz (half the sample rate)",
+                foreground=theme.WARNING)
+        if self._aliasing:
+            names = ", ".join(f"CH{i + 1}" for i in sorted(self._aliasing))
+            self._summary.set(f"aliasing warning on {names} - the sequence can still be saved", theme.WARNING)
 
     def _save(self) -> None:
         if self._pending is not None:
@@ -474,18 +550,16 @@ class AwgEditorPanel(ttk.Frame):
         self._initial_dir = Path(path).parent
 
 
-def _same_waveform(a: AwgWaveform, b: AwgWaveform | None) -> bool:
-    return (b is not None and a.sample_rate_hz == b.sample_rate_hz and a.ranges == b.ranges
-            and a.source_path == b.source_path and np.array_equal(a.currents_A, b.currents_A))
+def _is_segment_row(row) -> bool:
+    """A saved segment: [formula, t_start, t_stop], all text."""
+    return isinstance(row, list) and len(row) == 3 and all(isinstance(v, str) for v in row)
 
 
 def _saved_segments(saved: dict) -> list[list[Segment]]:
     """The segments typed last time; the formulas of older settings become one segment each."""
     segments = saved.get("segments")
     if (isinstance(segments, list) and len(segments) == N_CHANNELS
-            and all(isinstance(ch, list) and ch and all(isinstance(x, list) and len(x) == 3
-                                                         and all(isinstance(v, str) for v in x) for x in ch)
-                    for ch in segments)):
+            and all(isinstance(ch, list) and ch and all(_is_segment_row(x) for x in ch) for ch in segments)):
         return [[Segment(*x) for x in ch] for ch in segments]
     formulas = saved.get("formulas")
     if not (isinstance(formulas, list) and len(formulas) == N_CHANNELS and all(isinstance(f, str) for f in formulas)):

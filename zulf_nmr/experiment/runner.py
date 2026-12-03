@@ -127,11 +127,11 @@ class ExperimentRunner:
 
         expected = self.expected_points
         deadline = time.monotonic() + self._max_duration_s()
-        blocks: list[np.ndarray] = []
+        columns = [ch - 1 for ch in self.config.acquisition.channels]
+        samples_so_far = np.empty((expected, len(columns)))
         received = 0
         chunk_index = 0
         done = False
-        columns = [ch - 1 for ch in self.config.acquisition.channels]
         last_data = 0.0
 
         while received < expected:
@@ -146,13 +146,14 @@ class ExperimentRunner:
                 samples = None
             if samples is not None:
                 chunk_index += 1
-                blocks.append(samples)
-                received += len(samples)
+                take = min(len(samples), expected - received)
+                samples_so_far[received:received + take] = samples[:take, columns]
+                received += take
                 if self.on_progress:
                     self.on_progress(index, received, expected)
-                if self.on_data and blocks and time.monotonic() - last_data >= self.data_interval_s:
+                if self.on_data and received and time.monotonic() - last_data >= self.data_interval_s:
                     last_data = time.monotonic()
-                    self.on_data(index, np.concatenate(blocks)[:expected, columns])
+                    self.on_data(index, samples_so_far[:received])
                 continue
             if done:
                 log.warning("Transient %d: sequence done with %d/%d points", index, received, expected)
@@ -161,9 +162,7 @@ class ExperimentRunner:
             if not done:
                 time.sleep(self.poll_s)
 
-        if not blocks:
-            return np.empty((0, len(self.config.acquisition.channels)))
-        return np.concatenate(blocks)[:expected, columns]
+        return samples_so_far[:received]
 
     def _max_duration_s(self) -> float:
         last_event_ms = max((e.time_ms for e in self.config.events), default=0)
@@ -211,6 +210,23 @@ def save_csv(path: Path, data: np.ndarray, sample_rate_hz: float, channels: tupl
             block = table[start:start + _CSV_BLOCK_ROWS]
             f.write((row * len(block)) % tuple(block.ravel().tolist()))
     return path
+
+
+ADC_MAX = np.iinfo(np.uint16).max
+
+
+def compact(data: np.ndarray) -> np.ndarray:
+    """The same values in less memory, for keeping many transients: whole numbers from 0 to
+    65535 (raw ADC counts) as uint16 - a quarter of float64 - anything else as float32 -
+    half. Convert back with np.asarray(data, dtype=float) before arithmetic: uint16 wraps
+    around below 0."""
+    if data.dtype in (np.uint16, np.float32):
+        return data
+    if data.size and data.min() >= 0 and data.max() <= ADC_MAX:
+        counts = data.astype(np.uint16)
+        if np.array_equal(counts, data):
+            return counts
+    return data.astype(np.float32)
 
 
 def running_average(previous: np.ndarray | None, data: np.ndarray, count: int) -> np.ndarray:

@@ -34,6 +34,9 @@ from zulf_nmr.hardware.awg import (
 )
 
 MAX_SAMPLES = 1_000_000
+IDEAL_OVERSAMPLE = 32
+IDEAL_MAX_POINTS = 400_000
+ALIAS_WARNING_SHARE = 0.05
 
 
 def _shapes(t: np.ndarray) -> dict[str, object]:
@@ -85,7 +88,7 @@ def root(x, n, t: np.ndarray | None = None) -> np.ndarray:
 
 
 MATH = {
-    "sin": np.sin, "cos": np.cos, "tan": np.tan,
+    "sin": np.sin, "cos": np.cos,
     "asin": np.arcsin, "acos": np.arccos, "atan": np.arctan,
     "sinh": np.sinh, "cosh": np.cosh, "tanh": np.tanh,
     "exp": np.exp, "log": np.log, "log10": np.log10, "sqrt": np.sqrt, "root": root,
@@ -135,6 +138,7 @@ class SourceData:
         values[inside] = self.currents_mA[index[inside], int(n) - 1]
         return values
 
+
 _ALLOWED_NODES = (
     ast.Expression, ast.BinOp, ast.UnaryOp, ast.Compare, ast.Call, ast.Name, ast.Load, ast.Constant,
     ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.FloorDiv, ast.USub, ast.UAdd,
@@ -144,6 +148,20 @@ _ALLOWED_NODES = (
 
 class FormulaError(ValueError):
     pass
+
+
+class _FloatNumbers(ast.NodeTransformer):
+    """Every whole number of a formula as a float, so that a power like 2**10**7 overflows
+    at once instead of being computed exactly, with millions of digits, for minutes."""
+
+    def visit_Constant(self, node: ast.Constant) -> ast.Constant:
+        if isinstance(node.value, int):
+            try:
+                value = float(node.value)
+            except OverflowError:
+                raise FormulaError("a number in the formula is too large") from None
+            return ast.copy_location(ast.Constant(value), node)
+        return node
 
 
 def check_formula(text: str) -> ast.Expression:
@@ -180,7 +198,7 @@ def check_formula(text: str) -> ast.Expression:
             expected = ARITY.get(node.func.id, 1)
             if len(node.args) != expected:
                 raise FormulaError(f"{node.func.id}() takes {expected} argument(s), got {len(node.args)}")
-    return tree
+    return ast.fix_missing_locations(_FloatNumbers().visit(tree))
 
 
 def evaluate_formula(text: str, t: np.ndarray, source: SourceData | None = None,
@@ -197,7 +215,9 @@ def evaluate_formula(text: str, t: np.ndarray, source: SourceData | None = None,
             raise FormulaError("data() needs a file - open one with Open...")
         return source.channel(n, t)
 
-    names = {"t": t, "tau": t if tau is None else tau, **CONSTANTS, **MATH, "root": lambda x, n: root(x, n, t), **_shapes(t if tau is None else tau), "data": data}
+    segment_time = t if tau is None else tau
+    names = {"t": t, "tau": segment_time, **CONSTANTS, **MATH, "root": lambda x, n: root(x, n, t),
+             **_shapes(segment_time), "data": data}
     try:
         with np.errstate(all="ignore"):
             value = eval(compile(tree, "<formula>", "eval"), {"__builtins__": {}}, names)
@@ -206,6 +226,8 @@ def evaluate_formula(text: str, t: np.ndarray, source: SourceData | None = None,
         raise
     except TypeError as e:
         raise FormulaError(f"wrong arguments: {e}") from None
+    except OverflowError:
+        raise FormulaError("a number in the formula is too large") from None
     except Exception as e:
         raise FormulaError(str(e)) from None
     if not np.isfinite(value).all():
@@ -329,6 +351,31 @@ def sample_times(sample_rate_hz: float, duration_ms: float) -> np.ndarray:
     if n > MAX_SAMPLES:
         raise ValueError(f"{n} samples - at most {MAX_SAMPLES}")
     return np.arange(n) / sample_rate_hz
+
+
+def ideal_signal(channel: ChannelFormula, sample_rate_hz: float, duration_ms: float,
+                 source: SourceData | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """(times in s, values in mA) of a channel's formulas on a time grid much finer than the
+    sample rate (up to IDEAL_OVERSAMPLE points per sample): what the formulas describe,
+    before sampling."""
+    samples = max(int(round(sample_rate_hz * duration_ms / 1000)), 1)
+    factor = max(2, min(IDEAL_OVERSAMPLE, IDEAL_MAX_POINTS // samples))
+    t = np.arange(samples * factor) / (sample_rate_hz * factor)
+    return t, evaluate_channel(channel, t, duration_ms, source)
+
+
+def share_above_nyquist(t: np.ndarray, values: np.ndarray, sample_rate_hz: float) -> float:
+    """Share (0..1) of a signal's energy, its mean left out, above half the sample rate:
+    the part that sampling cannot represent and folds back as aliasing."""
+    if len(values) < 2:
+        return 0.0
+    varying = values - values.mean()
+    power = np.abs(np.fft.rfft(varying)) ** 2
+    total = float(power.sum())
+    if total <= 1e-18 * len(values):
+        return 0.0
+    above = np.fft.rfftfreq(len(values), t[1] - t[0]) > sample_rate_hz / 2
+    return float(power[above].sum()) / total
 
 
 def build_waveform(

@@ -16,6 +16,8 @@ Write-Host "ZULF-SCPI $version.$build"
 & .venv\Scripts\python -m PyInstaller --noconfirm --clean --onefile --windowed `
     --name ZULF-SCPI --paths . `
     --icon "$assets\icon.ico" --add-data "$assets;zulf_nmr\gui\assets" `
+    --collect-data vispy --collect-submodules vispy --collect-submodules OpenGL `
+    --hidden-import pyopengltk --exclude-module vispy.testing `
     --distpath exe --workpath build --specpath build `
     zulf_nmr\gui\__main__.py 2>&1 | ForEach-Object { "$_" }
 if ($LASTEXITCODE -ne 0) {
