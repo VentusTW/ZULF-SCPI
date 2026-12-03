@@ -18,6 +18,8 @@ Write-Host "ZULF-SCPI $version.$build"
     --icon "$assets\icon.ico" --add-data "$assets;zulf_nmr\gui\assets" `
     --collect-data vispy --collect-submodules vispy --collect-submodules OpenGL `
     --hidden-import pyopengltk --exclude-module vispy.testing `
+    --hidden-import vtkmodules.util.numpy_support --hidden-import vtkmodules.vtkInteractionStyle `
+    --hidden-import vtkmodules.vtkRenderingFreeType --hidden-import vtkmodules.vtkRenderingOpenGL2 `
     --distpath exe --workpath build --specpath build `
     zulf_nmr\gui\__main__.py 2>&1 | ForEach-Object { "$_" }
 if ($LASTEXITCODE -ne 0) {

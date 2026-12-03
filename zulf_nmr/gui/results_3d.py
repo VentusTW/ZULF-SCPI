@@ -1,6 +1,7 @@
 """3D view of the single transients of one set, drawn by the graphics card (vispy/OpenGL):
-every transient is its own trace at its own depth, as lines or as a waterfall of filled
-traces, one colour per transient. Dragging turns the plot and the wheel zooms it (so do
+every transient lies at its own depth. By default neighbouring transients are joined into
+one surface coloured by the value; they can also be shown as separate lines or as a waterfall
+of filled traces, one colour per transient. Dragging turns the plot and the wheel zooms it (so do
 the buttons beside it); dragging the numbers of the x axis cuts out a part of it, as on
 the 2D plots."""
 
@@ -17,7 +18,7 @@ from matplotlib import colormaps
 from PIL import Image, ImageTk
 
 from zulf_nmr.core.errors import english_error
-from zulf_nmr.gui import theme
+from zulf_nmr.gui import theme, vtk_viewer
 from zulf_nmr.gui.busy import busy
 from zulf_nmr.gui.round_button import RoundButton
 from zulf_nmr.gui.tooltip import Tooltip
@@ -27,7 +28,7 @@ log = logging.getLogger(__name__)
 
 MAX_POINTS = 2_000_000
 MODES = ("Signal", "Spectrum")
-STYLES = ("Lines", "Waterfall")
+STYLES = ("Surface", "Lines", "Waterfall")
 COLOUR_MAPS = ("turbo", "viridis", "plasma", "jet")
 TURN_STEP_DEG = 25.0
 ZOOM_STEP = 1.2
@@ -44,6 +45,17 @@ def envelope(x: np.ndarray, y: np.ndarray, points: int) -> tuple[np.ndarray, np.
     starts = np.linspace(0, n, max(points // 2, 1), endpoint=False).astype(int)
     lows, highs = np.minimum.reduceat(y, starts), np.maximum.reduceat(y, starts)
     return np.repeat(x[starts], 2), np.column_stack([lows, highs]).ravel()
+
+
+def peaks(x: np.ndarray, y: np.ndarray, points: int) -> tuple[np.ndarray, np.ndarray]:
+    """At most `points` points of a line, one per bin: the value farthest from zero. Traces
+    of equal length keep a common x grid, which a surface needs."""
+    n = len(x)
+    if n <= points:
+        return x, y
+    starts = np.linspace(0, n, points, endpoint=False).astype(int)
+    lows, highs = np.minimum.reduceat(y, starts), np.maximum.reduceat(y, starts)
+    return x[starts], np.where(highs >= -lows, highs, lows)
 
 
 def _number(text: str) -> float | None:
@@ -83,6 +95,7 @@ class ThreeDView(ttk.Frame):
         self._x_range: tuple[float, float] = (0.0, 1.0)
         self._x_drag: tuple | None = None
         self._single = False
+        self._shown: tuple | None = None
         self._scene = None
         self._build_controls(title)
         self._build_plot()
@@ -97,6 +110,9 @@ class ThreeDView(ttk.Frame):
         ttk.Button(top, text="Draw", style="Accent.TButton", command=self.draw).pack(side="right")
         ttk.Button(top, text="Save image…", style="Small.TButton", command=self._save_image).pack(side="right",
                                                                                                  padx=(0, 8))
+        vtk_button = ttk.Button(top, text="Open in VTK window", style="Small.TButton", command=self._open_vtk)
+        vtk_button.pack(side="right", padx=(0, 8))
+        Tooltip(vtk_button, "The traces shown here in a separate window drawn by VTK")
         controls = ttk.Frame(bar.body, style="Card.TFrame")
         controls.pack(side="top", fill="x", pady=(8, 0))
         channels = [f"CH{c}" for c in self._channel_numbers]
@@ -185,7 +201,8 @@ class ThreeDView(ttk.Frame):
     def _build_colour_bar(self, parent: tk.Misc) -> None:
         box = ttk.Frame(parent, style="Card.TFrame")
         box.pack(side="top", expand=True)
-        theme.caption(box, "Transient").pack(side="top")
+        self._bar_caption = theme.caption(box, "")
+        self._bar_caption.pack(side="top")
         self._bar_last = ttk.Label(box, text="", style="Card.TLabel", font=theme.mono(8))
         self._bar_last.pack(side="top")
         self._bar = ttk.Label(box, style="Card.TLabel")
@@ -193,14 +210,15 @@ class ThreeDView(ttk.Frame):
         self._bar_first = ttk.Label(box, text="", style="Card.TLabel", font=theme.mono(8))
         self._bar_first.pack(side="top")
 
-    def _show_colour_bar(self, first: int, last: int) -> None:
+    def _show_colour_bar(self, caption: str, first: str, last: str) -> None:
         width, height = COLOUR_BAR_PX
         column = colormaps[self._colours.get()](np.linspace(1.0, 0.0, height))
         pixels = np.repeat((column[:, None, :3] * 255).astype(np.uint8), width, axis=1)
         self._bar_image = ImageTk.PhotoImage(Image.fromarray(pixels), master=self)
         self._bar.config(image=self._bar_image)
-        self._bar_first.config(text=str(first))
-        self._bar_last.config(text=str(last))
+        self._bar_caption.config(text=caption)
+        self._bar_first.config(text=first)
+        self._bar_last.config(text=last)
 
     def turn(self, step: tuple[float, float] | None) -> None:
         """Turn the plot by (elevation, azimuth) degrees; None goes back to the start view."""
@@ -312,9 +330,14 @@ class ThreeDView(ttk.Frame):
             return self._message(f"No transients between {first} and {last}.")
         wanted = min(max(int(_number(self._points.get()) or available), 4), max(available, 4))
         points = min(wanted, max(MAX_POINTS // len(chosen), 4))
-        lines = [envelope(*self._trace(data, column, (low, high)), points) for _, data in chosen]
+        style = self._style.get() if len(chosen) > 1 else "Lines"
+        reduce = peaks if style == "Surface" else envelope
+        lines = [reduce(*self._trace(data, column, (low, high)), points) for _, data in chosen]
         if not all(len(x) for x, _ in lines):
             return self._message("Nothing in the chosen range.")
+        if style == "Surface":
+            shortest = min(len(x) for x, _ in lines)
+            lines = [(x[:shortest], values[:shortest]) for x, values in lines]
         bottom = min(float(values.min()) for _, values in lines)
         top = max(float(values.max()) for _, values in lines)
         signal = self._mode.get() == "Signal"
@@ -326,16 +349,22 @@ class ThreeDView(ttk.Frame):
         if was_single != self._single:
             self._scene.start_view(front=self._single)
         self._x_range = (low, high)
-        self._scene.draw(Traces([n for n, _ in chosen], lines, (low, high), (bottom, top),
-                                "Time (s)" if signal else "Frequency (Hz)", "Signal" if signal else "Amplitude"),
-                         self._colours.get(), filled=self._style.get() == "Waterfall")
-        self._show_colour_bar(chosen[0][0], chosen[-1][0])
+        x_label, z_label = ("Time (s)", "Signal") if signal else ("Frequency (Hz)", "Amplitude")
+        numbers = [n for n, _ in chosen]
+        self._scene.draw(Traces(numbers, lines, (low, high), (bottom, top), x_label, z_label),
+                         self._colours.get(), style)
+        if style == "Surface":
+            self._show_colour_bar(z_label, f"{bottom:.3g}", f"{top:.3g}")
+        else:
+            self._show_colour_bar("Transient", str(numbers[0]), str(numbers[-1]))
+        self._shown = (numbers, lines, x_label, z_label, style)
         reduced = f" (fewer than the {wanted} asked for)" if points < wanted else ""
         self._info.config(text=f"{self._channel.get()} · {len(chosen)} transient(s) x "
                                f"{max(len(x) for x, _ in lines)} points{reduced} · drag to turn, wheel to zoom",
                           foreground=theme.MUTED)
 
     def _message(self, text: str) -> None:
+        self._shown = None
         self._scene.clear()
         self._info.config(text=text, foreground=theme.MUTED)
 
@@ -378,6 +407,17 @@ class ThreeDView(ttk.Frame):
         self._x_drag = None
         self._scene.view.camera.interactive = True
         event.handled = True
+
+    def _open_vtk(self) -> None:
+        if self._shown is None:
+            return
+        numbers, lines, x_label, z_label, style = self._shown
+        title = f"{self._channel.get()} - {len(numbers)} transient(s)"
+        try:
+            path = vtk_viewer.save_traces(numbers, lines, x_label, z_label, title, self._colours.get(), style)
+            vtk_viewer.launch(path)
+        except OSError as e:
+            self._info.config(text=f"Cannot open the VTK window: {english_error(e)}", foreground=theme.DANGER)
 
     def _save_image(self) -> None:
         if self._scene is None:

@@ -1,5 +1,5 @@
-"""The OpenGL (vispy) scene of the 3D view: every transient as its own trace in a box with
-grid and numbers - x (time or frequency) to the right, the transient number in depth, the
+"""The OpenGL (vispy) scene of the 3D view: the transients as one surface or as separate
+traces in a box with grid and numbers - x (time or frequency) to the right, the transient number in depth, the
 value as the height."""
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from matplotlib.colors import to_rgba
 from matplotlib.ticker import MaxNLocator
 from vispy import app, scene
 
+from zulf_nmr.gui.vtk_viewer import surface_faces
 from zulf_nmr.utils.visualization import plot_style
 
 X_HALF = 5.0
@@ -74,13 +75,17 @@ class TraceScene:
         self._label_visual = None
         self.canvas.update()
 
-    def draw(self, traces: Traces, colour_map: str, filled: bool) -> None:
+    def draw(self, traces: Traces, colour_map: str, style: str) -> None:
+        """style: "Surface" (traces of equal length), "Lines" or "Waterfall"."""
         self.clear()
         self.canvas.bgcolor = plot_style.PANEL
         first, last = traces.numbers[0], traces.numbers[-1]
-        colours = colormaps[colour_map]((np.asarray(traces.numbers) - first) / max(last - first, 1))
         self._draw_box(traces, first, last)
-        self._draw_traces(traces, colours.astype(np.float32), first, last, filled)
+        if style == "Surface":
+            self._draw_surface(traces, colour_map, first, last)
+            return
+        colours = colormaps[colour_map]((np.asarray(traces.numbers) - first) / max(last - first, 1))
+        self._draw_traces(traces, colours.astype(np.float32), first, last, style == "Waterfall")
 
     def _positions(self, traces: Traces, first: int, last: int) -> list[np.ndarray]:
         result = []
@@ -90,6 +95,13 @@ class TraceScene:
                 _scaled(x, *traces.x_range, -X_HALF, 2 * X_HALF), np.full(len(x), depth),
                 _scaled(values, *traces.z_range, 0.0, Z_HEIGHT)]).astype(np.float32))
         return result
+
+    def _draw_surface(self, traces: Traces, colour_map: str, first: int, last: int) -> None:
+        vertices = np.concatenate(self._positions(traces, first, last))
+        colours = colormaps[colour_map](vertices[:, 2] / Z_HEIGHT).astype(np.float32)
+        faces = surface_faces(len(traces.lines), len(traces.lines[0][0])).astype(np.uint32)
+        mesh = scene.visuals.Mesh(vertices=vertices, faces=faces, vertex_colors=colours, parent=self._root)
+        mesh.set_gl_state("opaque", depth_test=True, cull_face=False)
 
     def _draw_traces(self, traces: Traces, colours: np.ndarray, first: int, last: int, filled: bool) -> None:
         positions = self._positions(traces, first, last)
