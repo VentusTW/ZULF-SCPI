@@ -144,15 +144,13 @@ def _style(ax: Axes, average: bool) -> None:
         ax.spines[side].set_visible(False)
 
 
-def setup_time_axes(ax: Axes, channels: tuple[int, ...], average: bool, start_s: float) -> Curves:
-    """The time plot of a trace without data: labels, legend, the acquisition start line.
+def setup_time_axes(ax: Axes, channels: tuple[int, ...], average: bool) -> Curves:
+    """The time plot of a trace without data: labels and legend.
 
-    The time axis counts from the start of the sequence; the first sample is at start_s
-    (the acquisition start), so the plot is empty before it.
+    The time axis counts from the start of the sequence; the first sample is at the
+    acquisition start, where the shown range begins.
     """
     curves = Curves(ax, channels, linewidth=1.0)
-    if start_s > 0:
-        ax.axvline(start_s, color=plot_style.MUTED, linewidth=0.8, linestyle="--")
     ax.set_xlabel("Time from the start of the sequence (s)", fontsize=8)
     ax.set_ylabel("Signal", fontsize=8)
     _style(ax, average)

@@ -15,12 +15,17 @@ from zulf_nmr.core.errors import english_error
 from zulf_nmr.hardware.awg import N_CHANNELS, RANGE_FULL_SCALE_A, AwgRange, AwgWaveform
 from zulf_nmr.hardware.awg_fit import fit_channel
 from zulf_nmr.hardware.awg_formula import (
+    ALIAS_WARNING_SHARE,
     ChannelFormula,
+    FormulaError,
     Segment,
     SourceData,
     build_waveform,
+    ideal_signal,
     open_for_editing,
     save_waveform,
+    segments_json,
+    share_above_nyquist,
 )
 from zulf_nmr.gui import theme, user_settings
 from zulf_nmr.gui.busy import busy
@@ -40,9 +45,9 @@ _KEYPAD = [
                  ["1", "2", "3", "-"],
                  ["0", ".", ",", "+"],
                  ["(", ")", "<", "C"]]),
-    ("Functions", [["sin", "cos", "tan"],
+    ("Functions", [["sin", "cos", "^"],
                    ["exp", "log", "abs"],
-                   ["^", "sqrt", "root"],
+                   ["sqrt", "root", ""],
                    ["min", "max", ""]]),
     ("Shapes", [["step", "pulse"],
                 ["ramp", "gauss"],
@@ -55,14 +60,14 @@ _KEYPAD = [
                         ["e", ""]]),
 ]
 _KEY_LABELS = {"<": "⌫"}
-_FUNCTIONS = {"sin", "cos", "tan", "exp", "log", "sqrt", "root", "abs", "min", "max",
+_FUNCTIONS = {"sin", "cos", "exp", "log", "sqrt", "root", "abs", "min", "max",
               "step", "pulse", "ramp", "gauss", "hann", "chirp", "data"}
 _KEY_NAMES = {
     "/": "divide", "*": "multiply", "-": "subtract (or minus)", "+": "add", "^": "power: 2^3 = 8",
     ".": "decimal point", ",": "separates the arguments of a function", "(": "opening bracket",
     ")": "closing bracket",
     "sin": "sin(x) - sine (x in radians)", "cos": "cos(x) - cosine (x in radians)",
-    "tan": "tan(x) - tangent (x in radians)", "exp": "exp(x) - exponential function, e to the power x",
+    "exp": "exp(x) - exponential function, e to the power x",
     "log": "log(x) - natural logarithm", "sqrt": "sqrt(x) - square root",
     "root": "root(x, n) - n-th root of x; an odd n also takes x < 0: root(-8, 3) = -2",
     "abs": "abs(x) - absolute value",
@@ -132,7 +137,8 @@ class AwgEditorPanel(ttk.Frame):
         self._pending: str | None = None
         self._waveform: AwgWaveform | None = None
         self._pending_preview: str | None = None
-        self._drawn: AwgWaveform | None = None
+        self._drawn: tuple | None = None
+        self._aliasing: dict[int, float] = {}
         self._errors: list[str] = []
         self._source: SourceData | None = None
 
@@ -417,15 +423,48 @@ class AwgEditorPanel(ttk.Frame):
             self._summary.set("fix the errors - the preview shows the last valid version", theme.DANGER)
 
     def _draw_preview(self) -> None:
+        """Draw the samples with the ideal signal over them and warn about aliasing."""
         self._pending_preview = None
         waveform = self._waveform
-        if waveform is None or _same_waveform(waveform, self._drawn):
+        if waveform is None:
             return
-        self._drawn = waveform
-        self._figure.clear()
-        self._figure.set_facecolor(plot_style.PANEL)
-        plot_awg(waveform, fig=self._figure, show_title=False)
-        self._canvas.draw_idle()
+        channels = self._channels()
+        key = (segments_json(channels), waveform.ranges, waveform.sample_rate_hz, waveform.n_samples,
+               id(self._source))
+        if key != self._drawn:
+            self._drawn = key
+            duration_ms = float(self._duration.get().replace(",", "."))
+            ideal = [self._ideal(i, channel, waveform.sample_rate_hz, duration_ms)
+                     for i, channel in enumerate(channels)]
+            self._aliasing = {
+                i: share for i, signal in enumerate(ideal) if signal is not None
+                and (share := share_above_nyquist(*signal, waveform.sample_rate_hz)) > ALIAS_WARNING_SHARE
+            }
+            self._figure.clear()
+            self._figure.set_facecolor(plot_style.PANEL)
+            plot_awg(waveform, fig=self._figure, show_title=False, ideal=ideal)
+            self._canvas.draw_idle()
+        self._show_aliasing(waveform)
+
+    def _ideal(self, index: int, channel: ChannelFormula, rate_hz: float, duration_ms: float):
+        if not self._has_formula(index):
+            return None
+        try:
+            return ideal_signal(channel, rate_hz, duration_ms, self._source)
+        except FormulaError:
+            return None
+
+    def _show_aliasing(self, waveform: AwgWaveform) -> None:
+        """Yellow warnings next to the channels; unlike errors they do not stop saving."""
+        for index, share in self._aliasing.items():
+            peak = abs(waveform.currents_A[:, index]).max() * 1000
+            self._status[index].config(
+                text=f"OK, peak {peak:.4g} mA - warning: aliasing, {share:.0%} of the signal energy is above "
+                     f"{waveform.sample_rate_hz / 2:g} Hz (half the sample rate)",
+                foreground=theme.WARNING)
+        if self._aliasing:
+            names = ", ".join(f"CH{i + 1}" for i in sorted(self._aliasing))
+            self._summary.set(f"aliasing warning on {names} - the sequence can still be saved", theme.WARNING)
 
     def _save(self) -> None:
         if self._pending is not None:
@@ -509,11 +548,6 @@ class AwgEditorPanel(ttk.Frame):
             self._set_segments(i, ch.segments)
             self._ranges[i].set(next(k for k, v in _RANGES.items() if v == ch.range_))
         self._initial_dir = Path(path).parent
-
-
-def _same_waveform(a: AwgWaveform, b: AwgWaveform | None) -> bool:
-    return (b is not None and a.sample_rate_hz == b.sample_rate_hz and a.ranges == b.ranges
-            and a.source_path == b.source_path and np.array_equal(a.currents_A, b.currents_A))
 
 
 def _is_segment_row(row) -> bool:

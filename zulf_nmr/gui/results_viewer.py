@@ -3,6 +3,7 @@ set, with spectra - live while the queue runs, or read back from a saved run."""
 
 from __future__ import annotations
 
+import math
 import time
 import tkinter as tk
 from pathlib import Path
@@ -30,6 +31,9 @@ from zulf_nmr.utils.visualization.results_plotter import (
 
 ROW_SIZE_IN = (11.0, 3.6)
 LIVE_AVERAGE_INTERVAL_S = 1.0
+LIVE_AXIS_STEPS = 4
+LIVE_HEADROOM = 1.25
+NAME_CHARS = 62
 EDGE_GRAB_PX = 10
 ZOOM_STEP = 1.25
 PAN_STEP = 0.2
@@ -72,6 +76,19 @@ class _SpanSelector(SpanSelector):
     frees it from a weakref finalizer that holds the canvas, so a closed plot (its figure,
     its toolbar and the data of the whole row) would stay in memory for good."""
 
+    def update_background(self, event) -> None:
+        """Take the picture behind the selection without showing it: matplotlib's own one
+        draws the plot without the selection to the screen first, which flickers on every
+        redraw of a growing trace."""
+        if "blit" in vars(self.canvas):
+            super().update_background(event)
+            return
+        self.canvas.blit = lambda *_args: None
+        try:
+            super().update_background(event)
+        finally:
+            del self.canvas.blit
+
     def _save_blit_background(self, background) -> None:
         if self._blit_background_id is None:
             self._blit_background_id = self.canvas._get_blit_background_id()
@@ -88,7 +105,7 @@ class _SpanSelector(SpanSelector):
 class TraceRow:
     """One trace: all channels in time (left) and the spectrum of the selected range (right).
 
-    The time axis runs from the sequence start (0) to the newest sample and widens while
+    The time axis runs from the acquisition start to the newest sample and widens while
     a transient is received. The toolbar above the plots zooms (to a rectangle), pans,
     goes back, saves and turns on two measuring cursors - on both plots; Home shows
     everything again. Ctrl + wheel zooms either plot, Shift + wheel moves it along its
@@ -112,6 +129,8 @@ class TraceRow:
         self.t_range: tuple[float, float] | None = None
         self._user_limits: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {}
         self._auto_ylim: tuple[float, float] | None = None
+        self._spec_top = 0.0
+        self._full_axis = False
         self._drawing = False
         self._spectrum = (np.zeros(1), np.zeros((1, len(channels))))
         self.on_scroll = on_scroll
@@ -128,7 +147,7 @@ class TraceRow:
             theme.Badge(self._header, "average", theme.ACCENT).pack(side="left", padx=(8, 0))
         self._name = ttk.Label(self._header, text="", style="Card.TLabel", cursor="hand2",
                                font=theme.mono(9, "bold" if average else "normal"),
-                               foreground=theme.TEXT if average else theme.MUTED)
+                               foreground=theme.TEXT if average else theme.MUTED, width=NAME_CHARS)
         self._name.pack(side="left", padx=6)
         self._name.bind("<Button-1>", lambda _e: self.toggle())
         self._readout = ttk.Label(self.frame, text="", style="Card.TLabel", font=theme.mono(9),
@@ -148,7 +167,7 @@ class TraceRow:
         self.figure = Figure(figsize=ROW_SIZE_IN)
         self.ax_time = self.figure.add_axes((0, 0, 1, 1))
         self.ax_spec = self.figure.add_axes((0, 0, 1, 1))
-        self._time_curves = setup_time_axes(self.ax_time, self.channels, self.average, self.start_s)
+        self._time_curves = setup_time_axes(self.ax_time, self.channels, self.average)
         self._spec_curves = setup_spectrum_axes(self.ax_spec, self.channels, self.average)
         self._watch_limits(self.ax_time, "time")
         self._watch_limits(self.ax_spec, "spec")
@@ -232,13 +251,15 @@ class TraceRow:
         zoom and the cursors are kept. live: the trace is still growing."""
         data = np.asarray(data, dtype=float)
         self.data, self.title, self.live = data.reshape(-1, 1) if data.ndim == 1 else data, title, live
-        self._name.config(text=title.replace("\n", "  \u2014  "))
+        self._name.config(text=title.split("\n")[0])
         if self.figure is None:
             return
         self._background = None
         self.ax_time.set_title(title, loc="left", fontsize=8, fontweight="bold" if self.average else None,
                                color=theme.TEXT if self.average else theme.MUTED)
         data = self.data
+        if not live and len(data):
+            self._full_axis = True
 
         def smoothed() -> tuple[np.ndarray, np.ndarray]:
             t, values = smooth_for_display(data, self.rate)
@@ -252,12 +273,18 @@ class TraceRow:
         self.canvas.draw_idle()
 
     def _time_xlim(self) -> tuple[float, float]:
-        """From the sequence start (0) to the newest sample: the axis widens as the samples
-        of a transient arrive."""
+        """From the acquisition start to the newest sample. While the first trace is received
+        the axis widens in LIVE_AXIS_STEPS steps, not with every chunk; after a complete
+        trace it keeps the whole length."""
         end = self.start_s + len(self.data) / self.rate
+        length = self.total_s - self.start_s
+        if self.live and length > 0:
+            step = length / LIVE_AXIS_STEPS
+            steps = LIVE_AXIS_STEPS if self._full_axis else math.ceil(len(self.data) / self.rate / step)
+            end = max(end, self.start_s + max(steps, 1) * step)
         if end <= self.start_s:
             end = max(self.total_s, self.start_s + 1 / self.rate)
-        return 0.0, end
+        return self.start_s, end
 
     def _set_limits(self, ax, plot: str, xlim, ylim) -> None:
         """Limits set by the program: the user's own if there are any, else xlim and ylim."""
@@ -285,10 +312,17 @@ class TraceRow:
         i0, i1 = sample_range(len(self.data), self.rate, self.t_range, self.start_s)
         self._spectrum = spectrum(self.data[i0:i1], self.rate)
         self._spec_curves.set_data(*self._spectrum)
-        self.ax_spec.set_title(spectrum_title(i0, i1, self.rate, self.start_s), loc="left", fontsize=8,
+        title = "Spectrum (acquiring...)" if self.live else spectrum_title(i0, i1, self.rate, self.start_s)
+        self.ax_spec.set_title(title, loc="left", fontsize=8,
                                color=theme.MUTED)
         ylim = self._spec_curves.y_limits()
-        self._set_limits(self.ax_spec, "spec", (0, self.rate / 2), ylim and (min(0.0, ylim[0]), ylim[1]))
+        if ylim is not None:
+            top = ylim[1]
+            if self.live:
+                top = self._spec_top if top <= self._spec_top else top * LIVE_HEADROOM
+            self._spec_top = top
+            ylim = min(0.0, ylim[0]), top
+        self._set_limits(self.ax_spec, "spec", (0, self.rate / 2), ylim)
         self._draw_cursors("spec")
 
     def _refresh_curves(self) -> None:
@@ -310,6 +344,7 @@ class TraceRow:
         """Home: both plots show all their data again and follow it."""
         self._user_limits.clear()
         self._auto_ylim = None
+        self._spec_top = 0.0
         self.show(self.data, self.title, self.live)
 
     def _new_selector(self) -> None:
@@ -609,7 +644,9 @@ class TraceRow:
             return
         start, end = ax.get_xlim()
         width = end - start
+        low = 0.0
         if ax is self.ax_time:
+            low = self.start_s
             limit, narrowest = max(self.total_s, self.start_s + len(self.data) / self.rate), 5 / self.rate
         else:
             freqs = self._spectrum[0]
@@ -623,8 +660,8 @@ class TraceRow:
             width = new_width
         else:
             start -= event.step * PAN_STEP * width
-        width = min(width, limit)
-        start = max(0.0, min(start, limit - width))
+        width = min(width, limit - low)
+        start = max(low, min(start, limit - width))
         ax.set_xlim(start, start + width)
         self.canvas.draw_idle()
 
@@ -803,9 +840,7 @@ class TransientBrowser:
         self._shown = number
         head = f"Set {self.set_index}: transient {number:03d} of {self.expected}"
         if self._live is not None and self._live[0] == number:
-            _, data, total = self._live
-            percent = 100 * len(data) // total if total else 0
-            self.row.show(data, f"{head}\nacquiring... {len(data)}/{total} samples ({percent}%)", live=True)
+            self.row.show(self._live[1], f"{head}\nacquiring...", live=True)
         elif number in self._data:
             data, file_name = self._data[number]
             self.row.show(data, f"{head}\n{file_name}")
@@ -881,7 +916,6 @@ class ResultsView(ttk.Frame):
         and the set's average with it, so the average is shown from the very start."""
         follow = self._at_bottom()
         self._browser(group, total_samples).live(number, data, total_samples)
-        percent = 100 * len(data) // total_samples if total_samples else 0
 
         complete, count = self._complete.get(group.set_index, (None, 0))
         now = time.monotonic()
@@ -897,7 +931,7 @@ class ResultsView(ttk.Frame):
             live_average[:k] = (complete[:k] * count + data[:k]) / (count + 1)
         self._average_row(group, total_samples).show(
             live_average, f"Set {group.set_index}: average - {count} complete transient(s) + transient "
-                          f"{number:03d} in progress ({percent}%)")
+                          f"{number:03d} in progress", live=True)
         self._follow(follow)
 
     def add_transient(self, group: ResultGroup, transient: Transient, average_data: np.ndarray, count: int) -> None:

@@ -34,6 +34,9 @@ from zulf_nmr.hardware.awg import (
 )
 
 MAX_SAMPLES = 1_000_000
+IDEAL_OVERSAMPLE = 32
+IDEAL_MAX_POINTS = 400_000
+ALIAS_WARNING_SHARE = 0.05
 
 
 def _shapes(t: np.ndarray) -> dict[str, object]:
@@ -85,7 +88,7 @@ def root(x, n, t: np.ndarray | None = None) -> np.ndarray:
 
 
 MATH = {
-    "sin": np.sin, "cos": np.cos, "tan": np.tan,
+    "sin": np.sin, "cos": np.cos,
     "asin": np.arcsin, "acos": np.arccos, "atan": np.arctan,
     "sinh": np.sinh, "cosh": np.cosh, "tanh": np.tanh,
     "exp": np.exp, "log": np.log, "log10": np.log10, "sqrt": np.sqrt, "root": root,
@@ -348,6 +351,31 @@ def sample_times(sample_rate_hz: float, duration_ms: float) -> np.ndarray:
     if n > MAX_SAMPLES:
         raise ValueError(f"{n} samples - at most {MAX_SAMPLES}")
     return np.arange(n) / sample_rate_hz
+
+
+def ideal_signal(channel: ChannelFormula, sample_rate_hz: float, duration_ms: float,
+                 source: SourceData | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """(times in s, values in mA) of a channel's formulas on a time grid much finer than the
+    sample rate (up to IDEAL_OVERSAMPLE points per sample): what the formulas describe,
+    before sampling."""
+    samples = max(int(round(sample_rate_hz * duration_ms / 1000)), 1)
+    factor = max(2, min(IDEAL_OVERSAMPLE, IDEAL_MAX_POINTS // samples))
+    t = np.arange(samples * factor) / (sample_rate_hz * factor)
+    return t, evaluate_channel(channel, t, duration_ms, source)
+
+
+def share_above_nyquist(t: np.ndarray, values: np.ndarray, sample_rate_hz: float) -> float:
+    """Share (0..1) of a signal's energy, its mean left out, above half the sample rate:
+    the part that sampling cannot represent and folds back as aliasing."""
+    if len(values) < 2:
+        return 0.0
+    varying = values - values.mean()
+    power = np.abs(np.fft.rfft(varying)) ** 2
+    total = float(power.sum())
+    if total <= 1e-18 * len(values):
+        return 0.0
+    above = np.fft.rfftfreq(len(values), t[1] - t[0]) > sample_rate_hz / 2
+    return float(power[above].sum()) / total
 
 
 def build_waveform(

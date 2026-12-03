@@ -138,6 +138,7 @@ class NavItem(tk.Frame):
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
+        self._stale_plots: set[str] = set()
         saved_theme = user_settings.load_section(_SETTINGS).get("theme")
         theme.apply_theme(self, saved_theme if saved_theme in theme.THEMES else "dark")
         self.title("ZULF-SCPI")
@@ -323,6 +324,8 @@ class App(tk.Tk):
             self._panels[self._current].pack_forget()
         panel.pack(fill="both", expand=True)
         self._current = name
+        if name in self._stale_plots:
+            self.after(1, self._restyle_plots, name)
         for key, item in self._nav.items():
             item.set_active(key == name)
 
@@ -382,18 +385,26 @@ class App(tk.Tk):
         self._theme_btn.config(text="☀  Light" if theme.current() == "dark" else "☾  Dark")
 
     def _toggle_theme(self) -> None:
-        """Dark <-> light: repaint the window and draw the plots again."""
+        """Dark <-> light: repaint the window at once, then the plots of the console in view;
+        those of the other consoles are drawn again when they are shown."""
         theme.switch(self, "light" if theme.current() == "dark" else "dark")
         self._show_theme_button()
-        self._review.restyle()
-        for name in ("awg", "sequence"):
-            if self._panels.get(name) is not None:
-                self._panels[name].restyle()
-        self._results.restyle()
+        self._stale_plots = {"review", "results", "awg", "sequence"}
+        self.after(1, self._restyle_plots, self._current)
         self._last_connected = None
         self._poll_status(reschedule=False)
         self._progress_label.config(foreground=theme.TEXT if self._runner else theme.MUTED)
         self._refresh_state()
+
+    def _restyle_plots(self, name: str | None) -> None:
+        """Draw the plots of a console in the current theme's colours, if they are not yet."""
+        if name not in self._stale_plots:
+            return
+        self._stale_plots.discard(name)
+        panel = {"review": self._review, "results": self._results}.get(name) or self._panels.get(name)
+        if panel is not None:
+            with busy(self, "Drawing the plots…"):
+                panel.restyle()
 
     def _set_status(self, connected: bool) -> None:
         port, baud = self._settings.port, self._settings.baudrate
