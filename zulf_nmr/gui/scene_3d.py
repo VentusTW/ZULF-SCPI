@@ -9,7 +9,6 @@ import tkinter as tk
 from dataclasses import dataclass
 
 import numpy as np
-from matplotlib import colormaps
 from matplotlib.colors import to_rgba
 from matplotlib.ticker import MaxNLocator
 from vispy import app, scene
@@ -25,8 +24,9 @@ START_AZIMUTH = 30.0
 START_SCALE = 11.0
 FOV_DEG = 30.0
 ZOOM_LIMITS = (0.3, 20.0)
-X_NUMBERS_BAND_PX = 18
+NUMBERS_BAND_PX = 18
 LABEL_GAP = 0.45
+LINE_WIDTH = 2
 
 
 @dataclass
@@ -65,26 +65,27 @@ class TraceScene:
                                                  fov=FOV_DEG, center=(0.0, 0.0, Z_HEIGHT / 2.4),
                                                  scale_factor=START_SCALE)
         self._root = scene.Node(parent=self.view.scene)
-        self._x_marks: list[tuple[float, np.ndarray]] = []
+        self._marks: dict[str, list[tuple[float, np.ndarray]]] = {}
         self._label_visual = None
 
     def clear(self) -> None:
         self._root.parent = None
         self._root = scene.Node(parent=self.view.scene)
-        self._x_marks = []
+        self._marks = {}
         self._label_visual = None
         self.canvas.update()
 
-    def draw(self, traces: Traces, colour_map: str, style: str) -> None:
-        """style: "Surface" (traces of equal length), "Lines" or "Waterfall"."""
+    def draw(self, traces: Traces, colours: np.ndarray, heights, style: str) -> None:
+        """style: "Surface" (traces of equal length), "Lines" or "Waterfall". colours: RGBA
+        per trace; heights: for a surface, RGBA of positions 0..1 up the box, or None to
+        colour it by trace."""
         self.clear()
         self.canvas.bgcolor = plot_style.PANEL
         first, last = traces.numbers[0], traces.numbers[-1]
         self._draw_box(traces, first, last)
         if style == "Surface":
-            self._draw_surface(traces, colour_map, first, last)
+            self._draw_surface(traces, colours, heights, first, last)
             return
-        colours = colormaps[colour_map]((np.asarray(traces.numbers) - first) / max(last - first, 1))
         self._draw_traces(traces, colours.astype(np.float32), first, last, style == "Waterfall")
 
     def _positions(self, traces: Traces, first: int, last: int) -> list[np.ndarray]:
@@ -96,9 +97,13 @@ class TraceScene:
                 _scaled(values, *traces.z_range, 0.0, Z_HEIGHT)]).astype(np.float32))
         return result
 
-    def _draw_surface(self, traces: Traces, colour_map: str, first: int, last: int) -> None:
+    def _draw_surface(self, traces: Traces, colours: np.ndarray, heights, first: int, last: int) -> None:
         vertices = np.concatenate(self._positions(traces, first, last))
-        colours = colormaps[colour_map](vertices[:, 2] / Z_HEIGHT).astype(np.float32)
+        if heights is None:
+            colours = np.repeat(colours, len(traces.lines[0][0]), axis=0)
+        else:
+            colours = heights(vertices[:, 2] / Z_HEIGHT)
+        colours = colours.astype(np.float32)
         faces = surface_faces(len(traces.lines), len(traces.lines[0][0])).astype(np.uint32)
         mesh = scene.visuals.Mesh(vertices=vertices, faces=faces, vertex_colors=colours, parent=self._root)
         mesh.set_gl_state("opaque", depth_test=True, cull_face=False)
@@ -110,7 +115,7 @@ class TraceScene:
         connect = np.ones(len(joined), dtype=bool)
         connect[np.cumsum(sizes) - 1] = False
         scene.visuals.Line(pos=joined, color=np.repeat(colours, sizes, axis=0), connect=connect,
-                           method="gl", antialias=True, parent=self._root)
+                           method="gl", width=LINE_WIDTH, antialias=True, parent=self._root)
         if not filled:
             return
         base = joined.copy()
@@ -150,7 +155,8 @@ class TraceScene:
         self._text([traces.x_label, "Transient", traces.z_label],
                    [(0, front - 1.0, 0), (X_HALF + 1.6, 0, 0), (-X_HALF - LABEL_GAP, -Y_HALF, Z_HEIGHT + 0.5)],
                    plot_style.TEXT, 10)
-        self._x_marks = [(v, np.array([x, front, 0.0])) for v, x in zip(x_ticks, x_at)]
+        self._marks = {"x": [(v, np.array([x, front, 0.0])) for v, x in zip(x_ticks, x_at)],
+                       "y": [(v, np.array([-X_HALF - LABEL_GAP, -Y_HALF, z])) for v, z in zip(z_ticks, z_at)]}
 
     def _text(self, labels: list[str], positions: list[tuple], colour: str, size: int) -> None:
         text = scene.visuals.Text(labels, pos=np.array(positions, dtype=np.float32), color=colour,
@@ -158,12 +164,14 @@ class TraceScene:
         text.set_gl_state("translucent", depth_test=False)
         self._label_visual = text
 
-    def x_numbers_at(self, pointer: tuple[float, float]) -> tuple[float, np.ndarray] | None:
-        """(x value, unit direction of the x axis on the screen) when pointer (pixels) is
-        over the numbers of the x axis, however the box is turned; else None."""
-        if len(self._x_marks) < 2 or self._label_visual is None:
+    def numbers_at(self, axis: str, pointer: tuple[float, float]) -> tuple[float, np.ndarray] | None:
+        """(value, unit direction of the axis on the screen) when pointer (pixels) is over
+        the numbers of the axis, however the box is turned; else None. axis: "x" (time or
+        frequency) or "y" (the value, drawn upwards)."""
+        marks = self._marks.get(axis, [])
+        if len(marks) < 2 or self._label_visual is None:
             return None
-        points = np.array([position for _, position in self._x_marks])
+        points = np.array([position for _, position in marks])
         mapped = self._label_visual.get_transform("visual", "canvas").map(points)
         screen = mapped[:, :2] / mapped[:, 3:]
         direction = screen[-1] - screen[0]
@@ -174,10 +182,10 @@ class TraceScene:
         offsets = np.asarray(pointer[:2]) - screen[0]
         along = float(offsets @ direction)
         across = abs(float(offsets[0] * direction[1] - offsets[1] * direction[0]))
-        if across > X_NUMBERS_BAND_PX or not -0.1 * length <= along <= 1.1 * length:
+        if across > NUMBERS_BAND_PX or not -0.1 * length <= along <= 1.1 * length:
             return None
         places = (screen - screen[0]) @ direction
-        values = [v for v, _ in self._x_marks]
+        values = [v for v, _ in marks]
         return float(np.interp(along, places, values)), direction
 
     def turn(self, elevation: float, azimuth: float) -> None:

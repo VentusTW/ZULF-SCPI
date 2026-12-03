@@ -15,7 +15,6 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-from matplotlib import colormaps
 
 VIEWER_ARGUMENT = "--vtk-viewer"
 SCREENSHOT_ARGUMENT = "--screenshot"
@@ -25,16 +24,18 @@ FILL_OPACITY = 0.3
 BACKGROUND = (0.067, 0.11, 0.188)
 FOREGROUND = (0.886, 0.91, 0.941)
 COLOUR_STEPS = 256
+LINE_WIDTH = 2
 
 
 def save_traces(numbers: list[int], lines: list[tuple[np.ndarray, np.ndarray]], x_label: str, z_label: str,
-                title: str, colour_map: str, style: str) -> Path:
+                title: str, colours: np.ndarray, heights, style: str) -> Path:
     """Write what to show to a new temporary file; the viewer deletes it after reading."""
     handle, name = tempfile.mkstemp(prefix="zulf_3d_", suffix=".npz")
     os.close(handle)
+    scale = np.empty((0, 4)) if heights is None else heights(np.linspace(0.0, 1.0, COLOUR_STEPS))
     np.savez(name, numbers=np.asarray(numbers), sizes=np.asarray([len(x) for x, _ in lines]),
              x=np.concatenate([x for x, _ in lines]), values=np.concatenate([v for _, v in lines]),
-             x_label=x_label, z_label=z_label, title=title, colour_map=colour_map, style=style)
+             x_label=x_label, z_label=z_label, title=title, colours=colours, scale=scale, style=style)
     return Path(name)
 
 
@@ -107,18 +108,30 @@ def surface_faces(count: int, length: int) -> np.ndarray:
     return np.concatenate([np.stack([a, b, c], -1).reshape(-1, 3), np.stack([b, d, c], -1).reshape(-1, 3)])
 
 
-def _surface_actor(data: dict, points: np.ndarray, lookup):
+def _lookup(colours: np.ndarray, low: float, high: float):
+    from vtkmodules.vtkCommonCore import vtkLookupTable
+
+    lookup = vtkLookupTable()
+    lookup.SetNumberOfTableValues(len(colours))
+    for i, colour in enumerate(colours):
+        lookup.SetTableValue(i, *colour)
+    lookup.SetTableRange(low, high)
+    return lookup
+
+
+def _surface_actor(data: dict, points: np.ndarray, scalars: np.ndarray, lookup):
     faces = surface_faces(len(data["sizes"]), int(data["sizes"][0]))
-    return _actor(points, data["values"], lookup,
+    return _actor(points, scalars, lookup,
                   triangles=_cells(faces.ravel(), np.arange(0, faces.size + 1, 3)))
 
 
 def _trace_actors(data: dict, points: np.ndarray, trace: np.ndarray, lookup) -> list:
     """One polyline per trace; "Waterfall" adds a see-through wall under each (not joined)."""
     sizes = data["sizes"]
-    scalars = data["numbers"][trace]
+    scalars = trace
     offsets = np.concatenate([[0], np.cumsum(sizes)])
     actors = [_actor(points, scalars, lookup, lines=_cells(np.arange(len(points)), offsets))]
+    actors[0].GetProperty().SetLineWidth(LINE_WIDTH)
     if str(data["style"]) == "Waterfall":
         base = points.copy()
         base[:, 2] = 0.0
@@ -171,30 +184,36 @@ def build_window(data: dict, offscreen: bool = False):
     """The render window with the traces, axes and colour bar."""
     for plugin in ("vtkInteractionStyle", "vtkRenderingFreeType", "vtkRenderingOpenGL2"):
         importlib.import_module(f"vtkmodules.{plugin}")
-    from vtkmodules.vtkCommonCore import vtkLookupTable
     from vtkmodules.vtkRenderingAnnotation import vtkScalarBarActor
     from vtkmodules.vtkRenderingCore import vtkRenderer, vtkRenderWindow
 
     points, trace, bounds = _geometry(data)
-    lookup = vtkLookupTable()
-    colour_map = colormaps[str(data["colour_map"])]
-    lookup.SetNumberOfTableValues(COLOUR_STEPS)
-    for i in range(COLOUR_STEPS):
-        lookup.SetTableValue(i, *colour_map(i / (COLOUR_STEPS - 1)))
     surface = str(data["style"]) == "Surface"
-    lookup.SetTableRange(*(bounds[4:6] if surface else bounds[2:4]))
+    by_height = len(data["scale"]) > 0
+    colours, numbers = data["colours"], data["numbers"]
+    by_trace = _lookup(colours, 0, max(len(colours) - 1, 1))
+    if by_height:
+        lookup = _lookup(data["scale"], bounds[4], bounds[5])
+    else:
+        positions = np.linspace(bounds[2], bounds[3], COLOUR_STEPS)
+        nearest = np.searchsorted((numbers[:-1] + numbers[1:]) / 2, positions)
+        lookup = _lookup(colours[nearest], bounds[2], bounds[3])
 
     renderer = vtkRenderer()
     renderer.SetBackground(*BACKGROUND)
-    actors = [_surface_actor(data, points, lookup)] if surface else _trace_actors(data, points, trace, lookup)
+    if surface:
+        scalars, table = (data["values"], lookup) if by_height else (trace, by_trace)
+        actors = [_surface_actor(data, points, scalars, table)]
+    else:
+        actors = _trace_actors(data, points, trace, by_trace)
     for actor in actors:
         renderer.AddActor(actor)
     renderer.AddActor(_axes_actor(renderer, data, bounds))
     bar = vtkScalarBarActor()
     bar.SetLookupTable(lookup)
-    bar.SetTitle(str(data["z_label"]) if surface else "Transient")
-    bar.SetLabelFormat("{:.3g}" if surface else "{:.0f}")
-    bar.SetNumberOfLabels(6 if surface else min(int(bounds[3] - bounds[2]) + 1, 6))
+    bar.SetTitle(str(data["z_label"]) if by_height else "Transient")
+    bar.SetLabelFormat("{:.3g}" if by_height else "{:.0f}")
+    bar.SetNumberOfLabels(6 if by_height else min(int(bounds[3] - bounds[2]) + 1, 6))
     bar.SetPosition(0.91, 0.25)
     bar.SetWidth(0.07)
     bar.SetHeight(0.5)

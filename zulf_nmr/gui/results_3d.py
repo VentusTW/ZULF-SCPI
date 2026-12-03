@@ -1,9 +1,10 @@
 """3D view of the single transients of one set, drawn by the graphics card (vispy/OpenGL):
 every transient lies at its own depth. By default neighbouring transients are joined into
 one surface coloured by the value; they can also be shown as separate lines or as a waterfall
-of filled traces, one colour per transient. Dragging turns the plot and the wheel zooms it (so do
-the buttons beside it); dragging the numbers of the x axis cuts out a part of it, as on
-the 2D plots."""
+of filled traces, one colour per transient. The colours come from a colour map, a gradient of
+the user's or are chosen for every transient. Dragging turns the plot and the wheel zooms it (so do
+the buttons beside it); dragging the numbers of the x or y (value) axis cuts out a part of
+it, as on the 2D plots."""
 
 from __future__ import annotations
 
@@ -14,14 +15,16 @@ from tkinter import filedialog, ttk
 from typing import Callable
 
 import numpy as np
-from matplotlib import colormaps
+from matplotlib.colors import to_hex
 from PIL import Image, ImageTk
 
 from zulf_nmr.core.errors import english_error
-from zulf_nmr.gui import theme, vtk_viewer
+from zulf_nmr.gui import theme, trace_colours, user_settings, vtk_viewer
 from zulf_nmr.gui.busy import busy
+from zulf_nmr.gui.colour_dialog import ColourDialog
 from zulf_nmr.gui.round_button import RoundButton
 from zulf_nmr.gui.tooltip import Tooltip
+from zulf_nmr.utils.visualization import plot_style
 from zulf_nmr.utils.visualization.results_plotter import spectrum
 
 log = logging.getLogger(__name__)
@@ -29,10 +32,11 @@ log = logging.getLogger(__name__)
 MAX_POINTS = 2_000_000
 MODES = ("Signal", "Spectrum")
 STYLES = ("Surface", "Lines", "Waterfall")
-COLOUR_MAPS = ("turbo", "viridis", "plasma", "jet")
+SETTINGS = "view3d"
 TURN_STEP_DEG = 25.0
 ZOOM_STEP = 1.2
-X_PIXELS_PER_E = 160.0
+DRAG_PIXELS_PER_E = 160.0
+CURSORS = {"x": "sb_h_double_arrow", "y": "sb_v_double_arrow"}
 COLOUR_BAR_PX = (14, 160)
 
 
@@ -84,7 +88,7 @@ class ThreeDView(ttk.Frame):
         self._channel = tk.StringVar(value=f"CH{channels[0]}")
         self._mode = tk.StringVar(value=MODES[0])
         self._style = tk.StringVar(value=STYLES[0])
-        self._colours = tk.StringVar(value=COLOUR_MAPS[0])
+        self._load_colours()
         self._from = tk.StringVar()
         self._to = tk.StringVar()
         self._first = tk.StringVar()
@@ -93,13 +97,42 @@ class ThreeDView(ttk.Frame):
         self._auto = True
         self._filling = False
         self._x_range: tuple[float, float] = (0.0, 1.0)
-        self._x_drag: tuple | None = None
+        self._y_range: tuple[float, float] | None = None
+        self._y_extent: tuple[float, float] = (0.0, 1.0)
+        self._y_shown: tuple[float, float] = (0.0, 1.0)
+        self._drag: tuple | None = None
         self._single = False
         self._shown: tuple | None = None
         self._scene = None
         self._build_controls(title)
         self._build_plot()
         self._mode_changed()
+
+    def _load_colours(self) -> None:
+        saved = user_settings.load_section(SETTINGS)
+        choice = user_settings.text(saved, "colours", trace_colours.CHOICES[0])
+        self._colours = tk.StringVar(value=choice if choice in trace_colours.CHOICES else trace_colours.CHOICES[0])
+        stops = saved.get("gradient")
+        stops = stops if isinstance(stops, list) and len(stops) == 3 else trace_colours.DEFAULT_STOPS
+        self._stops = [trace_colours.valid(c, d) for c, d in zip(stops, trace_colours.DEFAULT_STOPS)]
+        chosen = saved.get("transients")
+        self._chosen = {k: to_hex(v) for k, v in chosen.items() if trace_colours.valid(v, "")} \
+            if isinstance(chosen, dict) else {}
+
+    def _save_colours(self) -> None:
+        user_settings.save_section(SETTINGS, {"colours": self._colours.get(), "gradient": self._stops,
+                                              "transients": self._chosen})
+
+    def _edit_colours(self) -> None:
+        """Choose own colours; a built-in map selected now gives way to the gradient."""
+        if self._colours.get() not in (trace_colours.GRADIENT, trace_colours.PER_TRANSIENT):
+            self._colours.set(trace_colours.GRADIENT)
+        numbers = self._shown[0] if self._shown else []
+        ColourDialog(self, self._colours.get(), numbers, self._stops, self._chosen, self._colours_changed)
+
+    def _colours_changed(self) -> None:
+        self._save_colours()
+        self.draw()
 
     def _build_controls(self, title: str) -> None:
         bar = theme.card(self, padding=10)
@@ -118,10 +151,13 @@ class ThreeDView(ttk.Frame):
         channels = [f"CH{c}" for c in self._channel_numbers]
         for label, var, values, width in (("Channel", self._channel, channels, 6),
                                           ("Show", self._mode, MODES, 9), ("Plot", self._style, STYLES, 9),
-                                          ("Colours", self._colours, COLOUR_MAPS, 8)):
+                                          ("Colours", self._colours, trace_colours.CHOICES, 12)):
             theme.caption(controls, label).pack(side="left")
             ttk.Combobox(controls, textvariable=var, values=list(values), state="readonly", width=width,
                          font=theme.mono(9)).pack(side="left", padx=(4, 14))
+        edit = ttk.Button(controls, text="Edit colours…", style="Small.TButton", command=self._edit_colours)
+        edit.pack(side="left", padx=(0, 14))
+        Tooltip(edit, "Your own gradient, or with \"per transient\" a colour for each transient")
         self._range_label = theme.caption(controls, "")
         self._range_label.pack(side="left")
         for var in (self._from, self._to):
@@ -149,7 +185,11 @@ class ThreeDView(ttk.Frame):
         self._field_traces = [(var, var.trace_add("write", lambda *_: self._typed()))
                               for var in (self._first, self._last, self._points)]
         self._field_traces += [(var, var.trace_add("write", lambda *_: self.draw()))
-                               for var in (self._channel, self._style, self._colours)]
+                               for var in (self._style,)]
+        self._field_traces.append((self._channel,
+                                   self._channel.trace_add("write", lambda *_: self._channel_changed())))
+        self._field_traces.append((self._colours,
+                                   self._colours.trace_add("write", lambda *_: self._colours_changed())))
         self._field_traces.append((self._mode, self._mode.trace_add("write", lambda *_: self._mode_changed())))
 
     def _build_plot(self) -> None:
@@ -173,9 +213,9 @@ class ThreeDView(ttk.Frame):
             return
         self._scene.widget.pack(side="top", fill="both", expand=True)
         events = self._scene.canvas.events
-        events.mouse_press.connect(self._x_press, position="first")
-        events.mouse_move.connect(self._x_motion, position="first")
-        events.mouse_release.connect(self._x_release, position="first")
+        events.mouse_press.connect(self._press, position="first")
+        events.mouse_move.connect(self._motion, position="first")
+        events.mouse_release.connect(self._release, position="first")
 
     def _build_turn_buttons(self, parent: tk.Misc) -> list[RoundButton]:
         """Arrows that turn the view by TURN_STEP_DEG, one back to the start view, zoom."""
@@ -210,9 +250,10 @@ class ThreeDView(ttk.Frame):
         self._bar_first = ttk.Label(box, text="", style="Card.TLabel", font=theme.mono(8))
         self._bar_first.pack(side="top")
 
-    def _show_colour_bar(self, caption: str, first: str, last: str) -> None:
-        width, height = COLOUR_BAR_PX
-        column = colormaps[self._colours.get()](np.linspace(1.0, 0.0, height))
+    def _show_colour_bar(self, caption: str, first: str, last: str, column: np.ndarray) -> None:
+        """column: the colours of the bar from the bottom up."""
+        width = COLOUR_BAR_PX[0]
+        column = column[::-1]
         pixels = np.repeat((column[:, None, :3] * 255).astype(np.uint8), width, axis=1)
         self._bar_image = ImageTk.PhotoImage(Image.fromarray(pixels), master=self)
         self._bar.config(image=self._bar_image)
@@ -256,6 +297,7 @@ class ThreeDView(ttk.Frame):
 
     def _set_auto(self) -> None:
         self._auto = True
+        self._y_range = None
         self._from.set("")
         self._to.set("")
         self.draw()
@@ -267,7 +309,12 @@ class ThreeDView(ttk.Frame):
         self._points.set(str(points))
         self._filling = False
 
+    def _channel_changed(self) -> None:
+        self._y_range = None
+        self.draw()
+
     def _mode_changed(self) -> None:
+        self._y_range = None
         self._range_label.config(text="Time (s)" if self._mode.get() == "Signal" else "Frequency (Hz)")
         self._from.set("")
         self._to.set("")
@@ -296,7 +343,7 @@ class ThreeDView(ttk.Frame):
         """Read the transients and draw those in the chosen range."""
         if self._scene is None:
             return
-        if self._x_drag is not None:
+        if self._drag is not None:
             self._build()
             return
         with busy(self, "Drawing the 3D plot…"):
@@ -345,66 +392,90 @@ class ThreeDView(ttk.Frame):
             bottom = 0.0
         if top <= bottom:
             top = bottom + 1.0
+        self._y_extent = (bottom, top)
+        if self._y_range is not None:
+            kept = max(bottom, self._y_range[0]), min(top, self._y_range[1])
+            if kept[1] > kept[0]:
+                bottom, top = kept
+                lines = [(x, np.clip(values, bottom, top)) for x, values in lines]
+        self._y_shown = (bottom, top)
         was_single, self._single = self._single, len(chosen) == 1
         if was_single != self._single:
             self._scene.start_view(front=self._single)
         self._x_range = (low, high)
         x_label, z_label = ("Time (s)", "Signal") if signal else ("Frequency (Hz)", "Amplitude")
         numbers = [n for n, _ in chosen]
+        colours, heights = self._colouring(numbers, style, plot_style.PANEL)
         self._scene.draw(Traces(numbers, lines, (low, high), (bottom, top), x_label, z_label),
-                         self._colours.get(), style)
-        if style == "Surface":
-            self._show_colour_bar(z_label, f"{bottom:.3g}", f"{top:.3g}")
+                         colours, heights, style)
+        steps = np.linspace(0.0, 1.0, COLOUR_BAR_PX[1])
+        if heights is not None:
+            self._show_colour_bar(z_label, f"{bottom:.3g}", f"{top:.3g}", heights(steps))
         else:
-            self._show_colour_bar("Transient", str(numbers[0]), str(numbers[-1]))
+            self._show_colour_bar("Transient", str(numbers[0]), str(numbers[-1]),
+                                  trace_colours.along_numbers(numbers, colours, len(steps)))
         self._shown = (numbers, lines, x_label, z_label, style)
         reduced = f" (fewer than the {wanted} asked for)" if points < wanted else ""
         self._info.config(text=f"{self._channel.get()} · {len(chosen)} transient(s) x "
-                               f"{max(len(x) for x, _ in lines)} points{reduced} · drag to turn, wheel to zoom",
+                               f"{max(len(x) for x, _ in lines)} points{reduced} · drag to turn, wheel to zoom, "
+                               "drag the x or y numbers to cut",
                           foreground=theme.MUTED)
+
+    def _colouring(self, numbers: list[int], style: str, background
+                   ) -> tuple[np.ndarray, trace_colours.Scale | None]:
+        """(a colour per transient, the colours by height of a surface or None)."""
+        choice = self._colours.get()
+        colours = trace_colours.trace_colours(numbers, choice, self._stops, self._chosen, background)
+        return colours, trace_colours.scale(choice, self._stops) if style == "Surface" else None
 
     def _message(self, text: str) -> None:
         self._shown = None
         self._scene.clear()
         self._info.config(text=text, foreground=theme.MUTED)
 
-    def _x_press(self, event) -> None:
+    def _press(self, event) -> None:
         if event.button != 1:
             return
-        hit = self._scene.x_numbers_at(event.pos)
-        if hit is None:
+        for axis in CURSORS:
+            hit = self._scene.numbers_at(axis, event.pos)
+            if hit is None:
+                continue
+            anchor, direction = hit
+            limits = self._x_range if axis == "x" else self._y_shown
+            self._drag = (axis, float(np.asarray(event.pos[:2]) @ direction), direction, limits, anchor)
+            self._scene.view.camera.interactive = False
+            event.handled = True
             return
-        anchor, direction = hit
-        self._x_drag = (float(np.asarray(event.pos[:2]) @ direction), direction, self._x_range, anchor)
-        self._scene.view.camera.interactive = False
-        event.handled = True
 
-    def _x_motion(self, event) -> None:
-        """Over the numbers of the x axis: a double arrow; dragged to the right the range
-        narrows, to the left it widens, around the value where the drag started."""
-        if self._x_drag is None:
+    def _motion(self, event) -> None:
+        """Over the numbers of the x or y axis: a double arrow; dragged towards higher values
+        the range narrows, the other way it widens, around the value where the drag started."""
+        if self._drag is None:
             if event.button is None:
-                over = self._scene.x_numbers_at(event.pos) is not None
-                self._scene.widget.config(cursor="sb_h_double_arrow" if over else "")
+                over = (c for a, c in CURSORS.items() if self._scene.numbers_at(a, event.pos) is not None)
+                self._scene.widget.config(cursor=next(over, ""))
             return
-        start, direction, (low, high), anchor = self._x_drag
+        axis, start, direction, (low, high), anchor = self._drag
         moved = float(np.asarray(event.pos[:2]) @ direction) - start
-        factor = math.exp(-max(-2000.0, min(moved, 2000.0)) / X_PIXELS_PER_E)
-        extent = self._extent(len(self._transients()[0][1]))
+        factor = math.exp(-max(-2000.0, min(moved, 2000.0)) / DRAG_PIXELS_PER_E)
+        extent = self._extent(len(self._transients()[0][1])) if axis == "x" else self._y_extent
         new_low = max(anchor - (anchor - low) * factor, extent[0])
         new_high = min(anchor + (high - anchor) * factor, extent[1])
         event.handled = True
-        if new_high - new_low <= 4 / self._rate:
+        if new_high - new_low <= (4 / self._rate if axis == "x" else (extent[1] - extent[0]) * 1e-4):
             return
         whole = new_low <= extent[0] and new_high >= extent[1]
-        self._from.set("" if whole else f"{new_low:.6g}")
-        self._to.set("" if whole else f"{new_high:.6g}")
+        if axis == "x":
+            self._from.set("" if whole else f"{new_low:.6g}")
+            self._to.set("" if whole else f"{new_high:.6g}")
+        else:
+            self._y_range = None if whole else (new_low, new_high)
         self.draw()
 
-    def _x_release(self, event) -> None:
-        if self._x_drag is None:
+    def _release(self, event) -> None:
+        if self._drag is None:
             return
-        self._x_drag = None
+        self._drag = None
         self._scene.view.camera.interactive = True
         event.handled = True
 
@@ -414,7 +485,8 @@ class ThreeDView(ttk.Frame):
         numbers, lines, x_label, z_label, style = self._shown
         title = f"{self._channel.get()} - {len(numbers)} transient(s)"
         try:
-            path = vtk_viewer.save_traces(numbers, lines, x_label, z_label, title, self._colours.get(), style)
+            colours, heights = self._colouring(numbers, style, vtk_viewer.BACKGROUND)
+            path = vtk_viewer.save_traces(numbers, lines, x_label, z_label, title, colours, heights, style)
             vtk_viewer.launch(path)
         except OSError as e:
             self._info.config(text=f"Cannot open the VTK window: {english_error(e)}", foreground=theme.DANGER)
