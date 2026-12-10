@@ -40,7 +40,7 @@ from zulf_nmr.gui.console_panel import MAX_SAVED_HISTORY, ConsolePanel
 from zulf_nmr.gui.queue_editor import QueuePanel
 from zulf_nmr.gui.results_viewer import ResultsPanel, ResultsView
 from zulf_nmr.gui.review import ReviewPanel
-from zulf_nmr.gui.sequence_editor import SequenceEditorPanel
+from zulf_nmr.gui.sequence_section import SequenceSection
 from zulf_nmr.gui.system_panel import SystemPanel
 from zulf_nmr.gui.tooltip import Tooltip
 from zulf_nmr.version import version_text
@@ -316,10 +316,11 @@ class App(tk.Tk):
         if panel is None and name == "awg":
             panel = self._panels["awg"] = self._build_awg_editor()
         if panel is None and name == "sequence":
-            panel = self._panels["sequence"] = SequenceEditorPanel(
+            panel = self._panels["sequence"] = SequenceSection(
                 self._content, lambda: self._system, DEFAULT_SYSTEM_CONFIG.parent.parent / "data",
                 on_saved=lambda path: self._log("info", f"Experiment file saved: {path}"),
-                on_add_to_queue=self._add_to_queue)
+                on_add_to_queue=lambda path: self._add_to_queue([path]),
+                on_add_many_to_queue=self._add_to_queue)
         if self._current is not None and self._panels.get(self._current) is not None:
             self._panels[self._current].pack_forget()
         panel.pack(fill="both", expand=True)
@@ -531,13 +532,14 @@ class App(tk.Tk):
         self._system_panel.show(system, self._system_note)
         self._connect()
 
-    def _add_to_queue(self, path: Path) -> None:
-        """An experiment file from the sequence editor goes to the end of the queue."""
+    def _add_to_queue(self, paths: list[Path]) -> None:
+        """Experiment files from the sequence editor go to the end of the queue."""
         if self._runner is not None:
             self._log("error", "The queue is running - abort it before changing it")
             return
-        self._queue_panel.add_files([path])
-        self._log("info", f"{path.name} added to the queue - review the sets to accept it")
+        self._queue_panel.add_files(paths)
+        names = paths[0].name if len(paths) == 1 else f"{len(paths)} files"
+        self._log("info", f"{names} added to the queue - review the sets to accept it")
         self.show_panel("queue")
 
     def _start_review(self, items: list[QueueItem]) -> None:

@@ -187,7 +187,8 @@ def load_awg_npz(
     if missing:
         raise ValueError(f"{path}: missing array(s) {', '.join(sorted(missing))}")
     unknown = arrays.keys() - {"currents_A", "sample_rate_hz", "ranges", "enable", "formulas", "segments",
-                               "duration_ms", "data_currents_A", "data_sample_rate_hz"}
+                               "duration_ms", "data_currents_A", "data_sample_rate_hz", "parameter_name",
+                               "parameter_value"}
     if unknown:
         raise ValueError(f"{path}: unknown array(s) {', '.join(sorted(unknown))}")
 

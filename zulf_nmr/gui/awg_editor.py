@@ -12,6 +12,7 @@ from matplotlib.figure import Figure
 import numpy as np
 
 from zulf_nmr.core.errors import english_error
+from zulf_nmr.experiment import sweep
 from zulf_nmr.hardware.awg import N_CHANNELS, RANGE_FULL_SCALE_A, AwgRange, AwgWaveform
 from zulf_nmr.hardware.awg_fit import fit_channel
 from zulf_nmr.hardware.awg_formula import (
@@ -23,12 +24,15 @@ from zulf_nmr.hardware.awg_formula import (
     build_waveform,
     ideal_signal,
     open_for_editing,
+    parameter_name_error,
     save_waveform,
+    saved_variable,
     segments_json,
     share_above_nyquist,
 )
 from zulf_nmr.gui import theme, user_settings
 from zulf_nmr.gui.busy import busy
+from zulf_nmr.gui.sweep_values import ValuesEditor
 from zulf_nmr.gui.axis_drag import AxisDrag
 from zulf_nmr.gui.tooltip import Tooltip
 from zulf_nmr.utils.visualization import plot_style
@@ -150,14 +154,20 @@ class AwgEditorPanel(ttk.Frame):
         self._rate = tk.StringVar(value=user_settings.text(saved, "sample_rate_hz", "10000"))
         self._duration = tk.StringVar(value=user_settings.text(saved, "duration_ms", "50"))
         self._show_ideal = tk.BooleanVar(value=saved.get("show_ideal") is not False)
+        sweep_saved = saved.get("sweep") if isinstance(saved.get("sweep"), dict) else {}
+        self._sweep_on = tk.BooleanVar(value=sweep_saved.get("on") is True)
+        self._param_name = tk.StringVar(value=user_settings.text(sweep_saved, "name", ""))
+        self._preview_value = tk.StringVar(value=user_settings.text(sweep_saved, "preview", ""))
         self._segments: list[list[_SegmentVars]] = [[] for _ in range(N_CHANNELS)]
         self._ranges = [tk.StringVar(value=r) for r in ranges]
         self._entries: list[ttk.Entry] = []
         self._active: ttk.Entry | None = None
 
         self._build_ui()
-        for var in (self._rate, self._duration, *self._ranges):
+        self._values.restore(sweep_saved.get("values"))
+        for var in (self._rate, self._duration, *self._ranges, self._param_name, self._preview_value):
             var.trace_add("write", lambda *_: self._schedule_update())
+        self._param_name.trace_add("write", lambda *_: self._sweep_changed())
         for i, channel in enumerate(segments):
             self._set_segments(i, channel)
         self._entries[0].focus_set()
@@ -183,6 +193,8 @@ class AwgEditorPanel(ttk.Frame):
             "sample_rate_hz": self._rate.get(),
             "duration_ms": self._duration.get(),
             "show_ideal": self._show_ideal.get(),
+            "sweep": {"on": self._sweep_on.get(), "name": self._param_name.get(),
+                      "preview": self._preview_value.get(), "values": self._values.settings()},
             "ranges": [r.get() for r in self._ranges],
             "segments": [[[s.formula.get(), s.start.get(), s.stop.get()] for s in channel]
                          for channel in self._segments],
@@ -207,6 +219,12 @@ class AwgEditorPanel(ttk.Frame):
 
         keypad = ttk.Frame(top, style="Card.TFrame")
         keypad.pack(side="right", anchor="n", padx=(16, 0))
+        self._param_group = ttk.LabelFrame(keypad, text="Sweep", padding=4)
+        self._param_button = ttk.Button(self._param_group, text="", width=6, takefocus=False, style="Key.TButton",
+                                        command=lambda: self._key(self._param_name.get().strip()))
+        self._param_button.grid()
+        self._param_group.grid(row=0, column=len(_KEYPAD), sticky="ns", padx=(6, 0))
+        Tooltip(self._param_button, "The sweep parameter: its value changes from file to file of a series")
         left = ttk.Frame(top, style="Card.TFrame")
         left.pack(side="left", fill="both", expand=True)
         params = ttk.Frame(left, style="Card.TFrame")
@@ -259,6 +277,9 @@ class AwgEditorPanel(ttk.Frame):
                     if key in _KEY_NAMES:
                         Tooltip(button, _KEY_NAMES[key])
 
+        self._build_sweep()
+        self._sweep_changed()
+
         preview = theme.card(self, padding=12)
         preview.pack(side="top", fill="both", expand=True, pady=(12, 0))
         options = ttk.Frame(preview.body, style="Card.TFrame")
@@ -278,6 +299,75 @@ class AwgEditorPanel(ttk.Frame):
         Tooltip(self._canvas.get_tk_widget(), "Current in mA versus time after :AWG:RUN, as the AWG outputs it "
                                               "(every sample held until the next)")
         theme.figure_widget(self._canvas).pack(side="top", fill="both", expand=True, pady=(6, 0))
+
+    def _build_sweep(self) -> None:
+        card = theme.card(self, padding=10)
+        card.pack(side="top", fill="x", pady=(12, 0))
+        row = ttk.Frame(card.body, style="Card.TFrame")
+        row.pack(side="top", fill="x")
+        on = ttk.Checkbutton(row, text="Sweep", variable=self._sweep_on, style="Card.TCheckbutton",
+                             command=self._sweep_changed)
+        on.pack(side="left")
+        Tooltip(on, "On: Save writes one file for every value of the parameter. Off: one file, made with the "
+                    "value chosen under \"Preview with\".")
+        theme.caption(row, "Parameter name").pack(side="left", padx=(14, 0))
+        name = ttk.Entry(row, textvariable=self._param_name, width=8, font=theme.mono(10))
+        name.pack(side="left", padx=(6, 14))
+        Tooltip(name, "A name to use in the formulas, e.g. amp in  amp*sin(2*pi*f*t)  (A is the unit ampere, so it cannot be used)  (letters, digits and _)")
+        theme.caption(row, "Preview with").pack(side="left")
+        self._preview_box = ttk.Combobox(row, textvariable=self._preview_value, state="readonly", width=12,
+                                         font=theme.mono(9))
+        self._preview_box.pack(side="left", padx=(6, 14))
+        self._sweep_note = ttk.Label(row, text="", style="Card.TLabel", foreground=theme.MUTED, font=theme.mono(8))
+        self._sweep_note.pack(side="left")
+        self._values = ValuesEditor(card.body, self._sweep_changed, initial_dir=lambda: str(self._initial_dir),
+                                    list_lines=1)
+        self._values.pack(side="top", fill="x", pady=(6, 0))
+
+    def _sweep_changed(self) -> None:
+        """The sweep parameter or its values changed: refresh the choice of the value to preview
+        with and the key of the keypad."""
+        name = self._param_name.get().strip()
+        problem = parameter_name_error(name) if name else None
+        try:
+            values = [sweep.format_number(v) for v in self._values.numbers()]
+        except ValueError:
+            values = []
+        self._preview_box.config(values=values)
+        if self._preview_value.get() not in values:
+            self._preview_value.set(values[0] if values else "")
+        shown = bool(name) and problem is None
+        if shown:
+            self._param_button.config(text=name)
+            self._param_group.grid()
+        else:
+            self._param_group.grid_remove()
+        if problem:
+            self._sweep_note.config(text=problem, foreground=theme.DANGER)
+        elif name and values:
+            self._sweep_note.config(text=f"{len(values)} value(s)", foreground=theme.MUTED)
+        else:
+            self._sweep_note.config(text="", foreground=theme.MUTED)
+        self._schedule_update()
+
+    def _variables(self) -> tuple[dict[str, float], str | None]:
+        """({name: the value to preview with}, a problem with the sweep). Without a name there is
+        no parameter."""
+        name = self._param_name.get().strip()
+        if not name:
+            return {}, None
+        problem = parameter_name_error(name)
+        if problem:
+            return {}, f"sweep parameter: {problem}"
+        try:
+            values = self._values.numbers()
+        except ValueError as e:
+            return {}, f"sweep values: {e}"
+        try:
+            chosen = float(self._preview_value.get())
+        except ValueError:
+            chosen = values[0]
+        return {name: chosen if chosen in values else values[0]}, None
 
     def _ideal_toggled(self) -> None:
         setter = getattr(self._figure, "set_ideal_visible", None)
@@ -409,9 +499,10 @@ class AwgEditorPanel(ttk.Frame):
         except ValueError:
             self._show(["sample rate and duration must be numbers"], [None] * N_CHANNELS, None)
             return
+        variables, problem = self._variables()
         waveform, errors, channel_errors = build_waveform(
-            self._channels(), rate, duration, self._max_rate, self._max_amp, self._source)
-        self._show(errors, channel_errors, waveform)
+            self._channels(), rate, duration, self._max_rate, self._max_amp, self._source, variables)
+        self._show(errors + ([problem] if problem else []), channel_errors, waveform)
 
     def _show(self, errors: list[str], channel_errors: list[str | None], waveform: AwgWaveform | None) -> None:
         self._errors = errors + [f"CH{i + 1}: {e}" for i, e in enumerate(channel_errors) if e]
@@ -443,12 +534,13 @@ class AwgEditorPanel(ttk.Frame):
         if waveform is None:
             return
         channels = self._channels()
+        variables = self._variables()[0]
         key = (segments_json(channels), waveform.ranges, waveform.sample_rate_hz, waveform.n_samples,
-               id(self._source))
+               id(self._source), tuple(variables.items()))
         if key != self._drawn:
             self._drawn = key
             duration_ms = float(self._duration.get().replace(",", "."))
-            ideal = [self._ideal(i, channel, waveform.sample_rate_hz, duration_ms)
+            ideal = [self._ideal(i, channel, waveform.sample_rate_hz, duration_ms, variables)
                      for i, channel in enumerate(channels)]
             self._aliasing = {
                 i: share for i, signal in enumerate(ideal) if signal is not None
@@ -461,11 +553,11 @@ class AwgEditorPanel(ttk.Frame):
             self._canvas.draw_idle()
         self._show_aliasing(waveform)
 
-    def _ideal(self, index: int, channel: ChannelFormula, rate_hz: float, duration_ms: float):
+    def _ideal(self, index: int, channel: ChannelFormula, rate_hz: float, duration_ms: float, variables):
         if not self._has_formula(index):
             return None
         try:
-            return ideal_signal(channel, rate_hz, duration_ms, self._source)
+            return ideal_signal(channel, rate_hz, duration_ms, self._source, variables)
         except FormulaError:
             return None
 
@@ -489,6 +581,9 @@ class AwgEditorPanel(ttk.Frame):
             messagebox.showerror("Cannot save", "Fix these problems first:\n\n" + "\n".join(self._errors),
                                  parent=self)
             return
+        if self._sweep_on.get() and self._param_name.get().strip():
+            self._save_series()
+            return
         path = filedialog.asksaveasfilename(
             parent=self, title="Save AWG sequence", initialdir=self._initial_dir,
             defaultextension=".npz", filetypes=[("AWG sequence", "*.npz")],
@@ -497,7 +592,7 @@ class AwgEditorPanel(ttk.Frame):
             return
         try:
             saved = save_waveform(path, self._waveform, self._channels(), float(self._duration.get()),
-                                  self._max_rate, self._max_amp, self._source)
+                                  self._max_rate, self._max_amp, self._source, self._variables()[0])
         except (OSError, ValueError) as e:
             messagebox.showerror("Cannot save", english_error(e), parent=self)
             return
@@ -508,6 +603,51 @@ class AwgEditorPanel(ttk.Frame):
                                      f"{saved.duration_s * 1000:g} ms\n\nUse it in an experiment file:\n"
                                      f'"awg_sequence": {{"type": "npz", "file_path": "sequences/{Path(path).name}"}}',
                             parent=self)
+
+    def _save_series(self) -> None:
+        """One file for every value of the sweep parameter, named after the base name chosen."""
+        name = self._param_name.get().strip()
+        values = self._values.numbers()
+        path = filedialog.asksaveasfilename(
+            parent=self, title=f"Save AWG sequences, one for every value of {name} (base name)",
+            initialdir=self._initial_dir, defaultextension=".npz", filetypes=[("AWG sequence", "*.npz")])
+        if not path:
+            return
+        if len(values) > sweep.CONFIRM_ABOVE and not messagebox.askyesno(
+                "Save the series", f"Generate {len(values)} AWG sequence files?", parent=self):
+            return
+        folder = Path(path).parent
+        names = sweep.series_names(Path(path).stem, [sweep.format_number(v) for v in values], ".npz", tag=name)
+        existing = [n for n in names if (folder / n).exists()]
+        if existing and not messagebox.askyesno(
+                "Save the series", f"{len(existing)} file(s) already exist, e.g. {existing[0]}.\n\nReplace them?",
+                parent=self):
+            return
+        rate, duration = float(self._rate.get().replace(",", ".")), float(self._duration.get().replace(",", "."))
+        channels = self._channels()
+        written, problems = [], []
+        with busy(self, "Writing the AWG sequences…"):
+            for value, file in zip(values, names):
+                waveform, errors, channel_errors = build_waveform(channels, rate, duration, self._max_rate,
+                                                                  self._max_amp, self._source, {name: value})
+                found = errors + [f"CH{i + 1}: {e}" for i, e in enumerate(channel_errors) if e]
+                if waveform is None or found:
+                    problems.append(f"{name} = {sweep.format_number(value)}: {found[0]}")
+                    continue
+                try:
+                    saved = save_waveform(folder / file, waveform, channels, duration, self._max_rate,
+                                          self._max_amp, self._source, {name: value})
+                except (OSError, ValueError) as e:
+                    problems.append(f"{name} = {sweep.format_number(value)}: {english_error(e)}")
+                    continue
+                written.append(folder / file)
+                if self._on_saved:
+                    self._on_saved(folder / file, saved)
+        self._initial_dir = folder
+        text = f"{len(written)} of {len(values)} AWG sequences written to {folder}\n\nFirst: {names[0]}"
+        if problems:
+            text += "\n\nNot written:\n" + "\n".join(problems[:12]) + ("\n…" if len(problems) > 12 else "")
+        (messagebox.showwarning if problems else messagebox.showinfo)("Saved", text, parent=self)
 
     def _fit(self) -> None:
         """Replace every data(n) formula with a guessed formula, where one fits the samples."""
@@ -563,6 +703,14 @@ class AwgEditorPanel(ttk.Frame):
             self._set_segments(i, ch.segments)
             self._ranges[i].set(next(k for k, v in _RANGES.items() if v == ch.range_))
         self._initial_dir = Path(path).parent
+        try:
+            variable = saved_variable(path)
+        except (OSError, ValueError, KeyError):
+            variable = None
+        if variable is not None:
+            self._sweep_on.set(False)
+            self._param_name.set(variable[0])
+            self._values.set_text(sweep.format_number(variable[1]))
 
 
 def _is_segment_row(row) -> bool:

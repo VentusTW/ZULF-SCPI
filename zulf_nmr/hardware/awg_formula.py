@@ -10,6 +10,9 @@ pulse(15*ms, 30*ms) in a segment starting at 16 ms is on from 31 to 46 ms. Outsi
 segments the channel is 0.
 data(n) is channel n of an opened .npz file (SourceData), so files without
 formulas can be edited too, e.g. "0.5 * data(1) + 3 * sin(2*pi*50*t)".
+A formula may also use the name of a sweep parameter (e.g. "A * sin(2*pi*f*t)"); its value
+is given when the formula is evaluated (variables), and a series of files is made by
+evaluating it once for each value.
 Only numbers, the names in NAMES, arithmetic, comparisons and calls of the
 functions in NAMES are accepted - the formula is checked before it is evaluated,
 so it cannot run any other Python code.
@@ -22,6 +25,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable, Mapping
 
 import numpy as np
 
@@ -37,6 +41,7 @@ MAX_SAMPLES = 1_000_000
 IDEAL_OVERSAMPLE = 32
 IDEAL_MAX_POINTS = 400_000
 ALIAS_WARNING_SHARE = 0.05
+PARAMETER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,15}")
 
 
 def _shapes(t: np.ndarray) -> dict[str, object]:
@@ -164,8 +169,18 @@ class _FloatNumbers(ast.NodeTransformer):
         return node
 
 
-def check_formula(text: str) -> ast.Expression:
-    """Parse a formula and make sure it uses only allowed names and operations."""
+def parameter_name_error(name: str) -> str | None:
+    """Why a sweep parameter cannot have this name; None when it can."""
+    if not PARAMETER_NAME.fullmatch(name):
+        return "the name must be 1-16 letters, digits or _, not starting with a digit"
+    if name in NAMES:
+        return f"'{name}' is already used by the formulas (time, a unit, a constant or a function)"
+    return None
+
+
+def check_formula(text: str, extra_names: Iterable[str] = ()) -> ast.Expression:
+    """Parse a formula and make sure it uses only allowed names and operations;
+    extra_names are the names of sweep parameters."""
     if len(text) > 2000:
         raise FormulaError("formula is too long")
     try:
@@ -188,7 +203,7 @@ def check_formula(text: str) -> ast.Expression:
             raise FormulaError(f"{node.id} is a function - write {node.id}(...)")
         if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float)):
             raise FormulaError(f"{node.value!r} is not a number")
-        if isinstance(node, ast.Name) and node.id not in NAMES:
+        if isinstance(node, ast.Name) and node.id not in NAMES and node.id not in extra_names:
             raise FormulaError(f"unknown name '{node.id}'")
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id not in (*MATH, *SHAPES, "data"):
@@ -202,13 +217,14 @@ def check_formula(text: str) -> ast.Expression:
 
 
 def evaluate_formula(text: str, t: np.ndarray, source: SourceData | None = None,
-                     tau: np.ndarray | None = None) -> np.ndarray:
+                     tau: np.ndarray | None = None, variables: Mapping[str, float] | None = None) -> np.ndarray:
     """Values of a formula (mA) at the times t (s); an empty formula is 0. tau is the
     time from the start of the segment (t when not given); the shapes take their times
-    from the start of the segment as well."""
+    from the start of the segment as well. variables: the values of sweep parameters."""
     if not text.strip():
         return np.zeros_like(t)
-    tree = check_formula(text)
+    variables = variables or {}
+    tree = check_formula(text, variables)
 
     def data(n):
         if source is None:
@@ -217,7 +233,7 @@ def evaluate_formula(text: str, t: np.ndarray, source: SourceData | None = None,
 
     segment_time = t if tau is None else tau
     names = {"t": t, "tau": segment_time, **CONSTANTS, **MATH, "root": lambda x, n: root(x, n, t),
-             **_shapes(segment_time), "data": data}
+             **_shapes(segment_time), "data": data, **variables}
     try:
         with np.errstate(all="ignore"):
             value = eval(compile(tree, "<formula>", "eval"), {"__builtins__": {}}, names)
@@ -279,7 +295,7 @@ def _bound_ms(text: str, default: float, what: str) -> float:
 
 
 def evaluate_channel(channel: ChannelFormula, t: np.ndarray, duration_ms: float,
-                     source: SourceData | None = None) -> np.ndarray:
+                     source: SourceData | None = None, variables: Mapping[str, float] | None = None) -> np.ndarray:
     """Values (mA) of a channel at the times t (s): every segment's formula in its time
     range, 0 outside them. Segments must lie within 0..duration_ms and not overlap.
 
@@ -314,9 +330,10 @@ def evaluate_channel(channel: ChannelFormula, t: np.ndarray, duration_ms: float,
             ranges.append((start, stop, number))
             inside = (t >= start / 1000 - 1e-12) & (t < stop / 1000 - 1e-12)
             if inside.any() and segment.formula.strip():
-                values[inside] = evaluate_formula(segment.formula, t[inside], source, t[inside] - start / 1000)
+                values[inside] = evaluate_formula(segment.formula, t[inside], source, t[inside] - start / 1000,
+                                                  variables)
             elif segment.formula.strip():
-                check_formula(segment.formula)
+                check_formula(segment.formula, variables or ())
         except FormulaError as e:
             raise FormulaError(f"{label}{e}") from None
     return values
@@ -354,14 +371,15 @@ def sample_times(sample_rate_hz: float, duration_ms: float) -> np.ndarray:
 
 
 def ideal_signal(channel: ChannelFormula, sample_rate_hz: float, duration_ms: float,
-                 source: SourceData | None = None) -> tuple[np.ndarray, np.ndarray]:
+                 source: SourceData | None = None, variables: Mapping[str, float] | None = None
+                 ) -> tuple[np.ndarray, np.ndarray]:
     """(times in s, values in mA) of a channel's formulas on a time grid much finer than the
     sample rate (up to IDEAL_OVERSAMPLE points per sample): what the formulas describe,
     before sampling."""
     samples = max(int(round(sample_rate_hz * duration_ms / 1000)), 1)
     factor = max(2, min(IDEAL_OVERSAMPLE, IDEAL_MAX_POINTS // samples))
     t = np.arange(samples * factor) / (sample_rate_hz * factor)
-    return t, evaluate_channel(channel, t, duration_ms, source)
+    return t, evaluate_channel(channel, t, duration_ms, source, variables)
 
 
 def share_above_nyquist(t: np.ndarray, values: np.ndarray, sample_rate_hz: float) -> float:
@@ -385,6 +403,7 @@ def build_waveform(
     max_sample_rate_hz: float = 10000,
     max_amplitude_A: float = 1.0,
     source: SourceData | None = None,
+    variables: Mapping[str, float] | None = None,
 ) -> tuple[AwgWaveform | None, list[str], list[str | None]]:
     """Evaluate the 4 channel formulas.
 
@@ -408,7 +427,7 @@ def build_waveform(
     currents = np.zeros((len(t), N_CHANNELS))
     for i, ch in enumerate(channels):
         try:
-            values_mA = evaluate_channel(ch, t, duration_ms, source)
+            values_mA = evaluate_channel(ch, t, duration_ms, source, variables)
         except FormulaError as e:
             channel_errors[i] = str(e)
             continue
@@ -427,14 +446,17 @@ def build_waveform(
 
 def save_waveform(path: str | Path, waveform: AwgWaveform, channels: list[ChannelFormula],
                   duration_ms: float, max_sample_rate_hz: float = 10000, max_amplitude_A: float = 1.0,
-                  source: SourceData | None = None) -> AwgWaveform:
+                  source: SourceData | None = None, variables: Mapping[str, float] | None = None) -> AwgWaveform:
     """Write the .npz (with the formulas - and the data() source if they use it - so the
     file can be edited again) and read it back with load_awg_npz to make sure the
-    experiment will accept it."""
+    experiment will accept it. variables (one sweep parameter) are written with it."""
     path = Path(path)
     extra = {}
+    if variables:
+        name, value = next(iter(variables.items()))
+        extra = {"parameter_name": name, "parameter_value": float(value)}
     if source is not None and any(ch.uses_data() for ch in channels):
-        extra = {"data_currents_A": source.currents_mA / 1000, "data_sample_rate_hz": source.sample_rate_hz}
+        extra |= {"data_currents_A": source.currents_mA / 1000, "data_sample_rate_hz": source.sample_rate_hz}
     np.savez(
         path,
         currents_A=waveform.currents_A,
@@ -446,6 +468,15 @@ def save_waveform(path: str | Path, waveform: AwgWaveform, channels: list[Channe
         **extra,
     )
     return load_awg_npz(path, max_sample_rate_hz=max_sample_rate_hz, max_amplitude_A=max_amplitude_A)
+
+
+def saved_variable(path: str | Path) -> tuple[str, float] | None:
+    """(name, value) of the sweep parameter a file was saved with, None when it has none."""
+    with np.load(path, allow_pickle=False) as data:
+        if "parameter_name" not in data.files or "parameter_value" not in data.files:
+            return None
+        name = str(data["parameter_name"])
+        return (name, float(data["parameter_value"])) if parameter_name_error(name) is None else None
 
 
 def open_for_editing(path: str | Path, max_sample_rate_hz: float = 10000, max_amplitude_A: float = 1.0

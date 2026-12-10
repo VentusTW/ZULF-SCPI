@@ -248,6 +248,11 @@ class SequenceEditorPanel(ttk.Frame):
         self._event_note.grid(row=5, column=0, columnspan=4, sticky="w", pady=(6, 0))
         self._show_form()
 
+    @property
+    def current_path(self) -> Path | None:
+        """The experiment file that is open (saved), None for a new one."""
+        return self._path
+
     def restyle(self) -> None:
         self._canvas.config(background=theme.FIELD)
         self._draw()
