@@ -16,14 +16,27 @@ MARKER_SAMPLES = 80
 IDEAL_DRAW_BINS = 2000
 
 
-def _y_range(values_mA, full_scale_mA: float) -> tuple[float, float]:
-    """Y axis of one channel: fitted to its own values (0 always shown, a margin around);
-    an empty channel (all zero) gets the standard scale, its range's full scale."""
-    low, high = min(float(values_mA.min()), 0.0), max(float(values_mA.max()), 0.0)
+def _y_range(values_mA, full_scale_mA: float, include_zero: bool = True) -> tuple[float, float]:
+    """Y axis of one channel: fitted to the values in view with a margin around; 0 is shown
+    too when include_zero. A channel that is all zero gets the standard scale, its range's
+    full scale."""
+    low, high = float(values_mA.min()), float(values_mA.max())
+    if include_zero:
+        low, high = min(low, 0.0), max(high, 0.0)
     if high - low == 0:
-        return -1.1 * full_scale_mA, 1.1 * full_scale_mA
+        if low == 0:
+            return -1.1 * full_scale_mA, 1.1 * full_scale_mA
+        return low - _Y_MARGIN * abs(low), high + _Y_MARGIN * abs(high)
     margin = _Y_MARGIN * (high - low)
     return low - margin, high + margin
+
+
+def _in_view(ax, t_ms: np.ndarray) -> slice:
+    """The samples to be seen in the x range of the axis, with the one before it (its value
+    is held into the view)."""
+    low, high = sorted(ax.get_xlim())
+    first = max(int(np.searchsorted(t_ms, low, "right")) - 1, 0)
+    return slice(first, max(int(np.searchsorted(t_ms, high, "right")), first + 1))
 
 
 def _show_samples(ax, dots, t_ms: np.ndarray) -> None:
@@ -53,10 +66,12 @@ def plot_awg(
     acquisition: tuple[float, float, tuple[int, ...]] | None = None,
     show_title: bool = True,
     ideal: list[tuple[np.ndarray, np.ndarray] | None] | None = None,
+    show_ideal: bool = True,
 ) -> Figure | SubFigure:
     """Draw one row per AWG channel: current in mA versus time in ms after :AWG:RUN.
 
-    The y range of every row fits its values. acquisition = (start_ms, end_ms, ADC
+    The y range of every row fits the values in view, and follows when the time axis is
+    zoomed or moved (the ideal curve counts only while it is shown). acquisition = (start_ms, end_ms, ADC
     channels) is drawn as a bar in a strip above the channels and as dashed lines at
     its start and end; the time axis shows the whole waveform and the start of the
     acquisition (zoom out to see a longer acquisition to its end). show_title=False
@@ -67,7 +82,9 @@ def plot_awg(
     MARKER_SAMPLES samples are in view, dots mark the samples themselves.
 
     ideal gives per channel (times in s, values in mA) of the signal before sampling (or
-    None); it is drawn as a thin line over the samples.
+    None); it is drawn as a thin line over the samples when show_ideal is true. The
+    returned figure gets set_ideal_visible(bool) to show or hide that line later; the y
+    axes then fit again.
     """
     if fig is None:
         import matplotlib.pyplot as plt
@@ -85,6 +102,8 @@ def plot_awg(
         view_end = max(awg_end, min(acquisition[1], acquisition[0] + 0.25 * awg_end))
 
     acquisition_colour = plot_style.CATEGORY_COLOURS["Acquisition"]
+    visible = {"ideal": show_ideal}
+    channels: list[tuple] = []
     for ch, (ax, range_) in enumerate(zip(axes, waveform.ranges), start=1):
         colour = plot_style.series(ch - 1)
         full_scale_mA = RANGE_FULL_SCALE_A[range_] * 1000
@@ -92,19 +111,15 @@ def plot_awg(
         (steps,) = ax.plot(np.append(t_ms, awg_end), np.append(values_mA, values_mA[-1:]),
                            drawstyle="steps-post", color=colour, linewidth=1.4, antialiased=True,
                            label="samples (AWG output)")
-        shown_mA = values_mA
+        smooth, ideal_ms, ideal_mA = None, None, None
         if ideal is not None and ideal[ch - 1] is not None:
             ideal_ms, ideal_mA = ideal[ch - 1][0] * 1000, ideal[ch - 1][1]
-            (smooth,) = ax.plot([], [], color=plot_style.TEXT, linewidth=0.8, alpha=0.7, label="ideal")
-            _show_ideal(ax, smooth, ideal_ms, ideal_mA)
-            ax.callbacks.connect("xlim_changed",
-                                 lambda ax_, line=smooth, t=ideal_ms, v=ideal_mA: _show_ideal(ax_, line, t, v))
-            shown_mA = np.concatenate([values_mA, [ideal_mA.min(), ideal_mA.max()]])
-            ax.legend(handles=[steps, smooth], loc="upper right", fontsize=7, ncol=2)
+            (smooth,) = ax.plot([], [], color=plot_style.TEXT, linewidth=0.8, alpha=0.7, label="ideal",
+                              visible=show_ideal)
         (dots,) = ax.plot(t_ms, values_mA, "o", color=colour, markersize=4, visible=False)
         ax.callbacks.connect("xlim_changed", lambda ax_, d=dots: _show_samples(ax_, d, t_ms))
+        channels.append((ax, steps, smooth, t_ms, values_mA, ideal_ms, ideal_mA, full_scale_mA, awg_end))
         ax.axhline(0, color=plot_style.GUIDE, linewidth=0.8, zorder=0)
-        ax.set_ylim(*_y_range(shown_mA, full_scale_mA))
         range_name = "LOW" if range_ == AwgRange.LOW else "HIGH"
         ax.set_ylabel(f"CH{ch} (mA)\n{range_name} ±{full_scale_mA:g}", fontsize=9)
         ax.grid(linestyle="--", alpha=0.4)
@@ -125,9 +140,38 @@ def plot_awg(
         for ax in axes:
             ax.axvline(start, color=acquisition_colour, linewidth=1.0, linestyle="--", zorder=1)
             ax.axvline(end, color=acquisition_colour, linewidth=1.0, linestyle="--", zorder=1)
+
+    def fit(channel: tuple) -> None:
+        ax, _steps, smooth, t_ms, values_mA, ideal_ms, ideal_mA, full_scale_mA, end_ms = channel
+        shown = values_mA[_in_view(ax, t_ms)]
+        if smooth is not None and visible["ideal"]:
+            _show_ideal(ax, smooth, ideal_ms, ideal_mA)
+            near = ideal_mA[_in_view(ax, ideal_ms)]
+            shown = np.concatenate([shown, [near.min(), near.max()]])
+        low, high = sorted(ax.get_xlim())
+        ax.set_ylim(*_y_range(shown, full_scale_mA, include_zero=low <= 0 and high >= end_ms))
+
+    def set_ideal_visible(show: bool) -> None:
+        visible["ideal"] = show
+        for channel in channels:
+            ax, steps, smooth = channel[:3]
+            if smooth is None:
+                continue
+            smooth.set_visible(show)
+            ax.legend(handles=[steps, smooth] if show else [], loc="upper right", fontsize=7, ncol=2)
+            fit(channel)
+        fig.canvas.draw_idle()
+
+    for channel in channels:
+        channel[0].callbacks.connect("xlim_changed", lambda _ax, c=channel: fit(c))
+    fig.set_ideal_visible = set_ideal_visible
     axes[-1].set_xlim(-0.02 * view_end, view_end * 1.02)
     for ax in axes:
         ax.callbacks.process("xlim_changed", ax)
+    for channel in channels:
+        if channel[2] is not None:
+            channel[0].legend(handles=[channel[1], channel[2]] if show_ideal else [], loc="upper right",
+                              fontsize=7, ncol=2)
     axes[-1].set_xlabel("Time after :AWG:RUN (ms)", fontweight="bold")
     name = waveform.source_path.name if waveform.source_path else "AWG sequence"
     if show_title:

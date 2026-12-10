@@ -149,6 +149,7 @@ class AwgEditorPanel(ttk.Frame):
             ranges = ["HIGH (1 A)"] * N_CHANNELS
         self._rate = tk.StringVar(value=user_settings.text(saved, "sample_rate_hz", "10000"))
         self._duration = tk.StringVar(value=user_settings.text(saved, "duration_ms", "50"))
+        self._show_ideal = tk.BooleanVar(value=saved.get("show_ideal") is not False)
         self._segments: list[list[_SegmentVars]] = [[] for _ in range(N_CHANNELS)]
         self._ranges = [tk.StringVar(value=r) for r in ranges]
         self._entries: list[ttk.Entry] = []
@@ -181,6 +182,7 @@ class AwgEditorPanel(ttk.Frame):
         user_settings.save_section(_SETTINGS, {
             "sample_rate_hz": self._rate.get(),
             "duration_ms": self._duration.get(),
+            "show_ideal": self._show_ideal.get(),
             "ranges": [r.get() for r in self._ranges],
             "segments": [[[s.formula.get(), s.start.get(), s.stop.get()] for s in channel]
                          for channel in self._segments],
@@ -259,6 +261,13 @@ class AwgEditorPanel(ttk.Frame):
 
         preview = theme.card(self, padding=12)
         preview.pack(side="top", fill="both", expand=True, pady=(12, 0))
+        options = ttk.Frame(preview.body, style="Card.TFrame")
+        options.pack(side="top", fill="x")
+        ideal_box = ttk.Checkbutton(options, text="Show ideal waveform", variable=self._show_ideal,
+                                    style="Card.TCheckbutton", command=self._ideal_toggled)
+        ideal_box.pack(side="left")
+        Tooltip(ideal_box, "The signal before sampling, as a thin line. Hidden, the y axes fit the AWG samples "
+                           "only (the ideal curve can be much larger than the samples).")
         self._figure = Figure(figsize=(11, 6), layout="constrained")
         self._canvas = FigureCanvasTkAgg(self._figure, master=preview.body)
         toolbar = NavigationToolbar2Tk(self._canvas, preview.body, pack_toolbar=False)
@@ -269,6 +278,11 @@ class AwgEditorPanel(ttk.Frame):
         Tooltip(self._canvas.get_tk_widget(), "Current in mA versus time after :AWG:RUN, as the AWG outputs it "
                                               "(every sample held until the next)")
         theme.figure_widget(self._canvas).pack(side="top", fill="both", expand=True, pady=(6, 0))
+
+    def _ideal_toggled(self) -> None:
+        setter = getattr(self._figure, "set_ideal_visible", None)
+        if setter is not None:
+            setter(self._show_ideal.get())
 
     def _set_segments(self, channel: int, segments: list[Segment]) -> None:
         """Replace the segments of a channel (at least one row stays)."""
@@ -442,7 +456,8 @@ class AwgEditorPanel(ttk.Frame):
             }
             self._figure.clear()
             self._figure.set_facecolor(plot_style.PANEL)
-            plot_awg(waveform, fig=self._figure, show_title=False, ideal=ideal)
+            plot_awg(waveform, fig=self._figure, show_title=False, ideal=ideal,
+                     show_ideal=self._show_ideal.get())
             self._canvas.draw_idle()
         self._show_aliasing(waveform)
 
