@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 from dataclasses import asdict
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -141,6 +142,7 @@ class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self._stale_plots: set[str] = set()
+        self._error_dialog_open = False
         saved_theme = user_settings.load_section(_SETTINGS).get("theme")
         theme.apply_theme(self, saved_theme if saved_theme in theme.THEMES else "dark")
         self.title("ZULF-SCPI")
@@ -861,6 +863,26 @@ class App(tk.Tk):
 
     def _log(self, tag: str, text: str) -> None:
         self._console.log(tag, text)
+
+    def report_callback_exception(self, exc_type, exc_value, exc_traceback) -> None:
+        """An error in a button, menu or timer: Tk would only print it where nobody looks, which
+        leaves the user with a click that does nothing. Show it, and keep the details in the log."""
+        details = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
+        log.error("Unexpected error:\n%s", details)
+        place = traceback.extract_tb(exc_traceback)[-1] if exc_traceback else None
+        where = f"\n\n{Path(place.filename).name}, line {place.lineno}, in {place.name}" if place else ""
+        text = f"{exc_type.__name__}: {english_error(exc_value)}"
+        try:
+            self._log("error", f"Unexpected error - {text}")
+            if not self._error_dialog_open:
+                self._error_dialog_open = True
+                try:
+                    messagebox.showerror("Unexpected error", f"{text}{where}\n\nThe details are in the log.",
+                                         parent=self)
+                finally:
+                    self._error_dialog_open = False
+        except tk.TclError:
+            pass
 
     def _drain_log(self) -> None:
         """Handle what the worker threads sent. Always scheduled again - an error in one

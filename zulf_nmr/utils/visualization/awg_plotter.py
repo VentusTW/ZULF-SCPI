@@ -128,7 +128,7 @@ def plot_awg(
             ax.spines[side].set_visible(False)
 
     if acquisition is not None:
-        start, end, channels = acquisition
+        start, end, acquired = acquisition
         strip.broken_barh([(start, end - start)], (0.2, 0.6), facecolors=acquisition_colour, alpha=0.35,
                           edgecolors=acquisition_colour, linewidth=1.0)
         strip.set_ylim(0, 1)
@@ -136,7 +136,7 @@ def plot_awg(
         strip.tick_params(axis="x", bottom=False)
         for side in ("top", "right", "left"):
             strip.spines[side].set_visible(False)
-        strip.set_title(f"Acquisition CH {', '.join(map(str, channels))}: {start:g} – {end:g} ms",
+        strip.set_title(f"Acquisition CH {', '.join(map(str, acquired))}: {start:g} – {end:g} ms",
                         loc="left", fontsize=8, color=acquisition_colour, fontweight="bold", pad=2)
         for ax in axes:
             ax.axvline(start, color=acquisition_colour, linewidth=1.0, linestyle="--", zorder=1)
