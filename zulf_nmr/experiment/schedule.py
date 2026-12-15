@@ -25,7 +25,6 @@ from zulf_nmr.experiment.parser import (
 )
 from zulf_nmr.experiment.runner import ExperimentAborted, ExperimentRunner, compact, running_average, save_csv
 from zulf_nmr.experiment.sequence import acquisition_window_ms
-from zulf_nmr.experiment.simulation import SIM_CHUNKS, SIM_TRANSIENT_S, choose_waves, simulate_transient
 from zulf_nmr.hardware.awg import AwgWaveform, load_awg_npz
 
 log = logging.getLogger(__name__)
@@ -249,8 +248,8 @@ class QueueRunner:
     <stamp>_ZULF_Thermal_Example_002_transient_001.csv. Every transient is saved as
     soon as it is complete and the average rewritten, so an aborted queue keeps them.
 
-    simulate=True produces simulated data instead of talking to the device
-    (spectrometer may then be None).
+    simulate=True only says that the spectrometer is the mock device (it is shown in the
+    status text); the sets run the same way as on the real one.
     on_status(text) reports what is happening (set started, waiting...);
     on_progress(set_index, transient, received, expected) forwards runner progress;
     on_live(group, transient_number, data_so_far) shows a transient while it is being
@@ -261,7 +260,7 @@ class QueueRunner:
 
     def __init__(
         self,
-        spectrometer: Spectrometer | None,
+        spectrometer: Spectrometer,
         items: list[QueueItem],
         results_root: str | Path,
         simulate: bool = False,
@@ -273,8 +272,6 @@ class QueueRunner:
         problems = queue_errors(items)
         if problems:
             raise ValueError("; ".join(problems))
-        if spectrometer is None and not simulate:
-            raise ValueError("a spectrometer is required unless simulate=True")
         self.spec = spectrometer
         self.items = list(items)
         self.results_root = Path(results_root)
@@ -383,11 +380,6 @@ class QueueRunner:
             if self.on_live:
                 self.on_live(group, number, data)
 
-        if self.simulate:
-            waves = choose_waves(item.config)
-            for number in range(1, item.config.output.average_count + 1):
-                on_transient(number, self._simulate(item, number, waves, progress, live))
-            return
         self._current = ExperimentRunner(
             self.spec,
             item.config,
@@ -402,19 +394,6 @@ class QueueRunner:
             self._current.run()
         finally:
             self._current = None
-
-    def _simulate(self, item: QueueItem, number: int, waves: dict[int, str], progress, live) -> np.ndarray:
-        """Simulated transient, delivered in parts over SIM_TRANSIENT_S like a real acquisition."""
-        data = simulate_transient(item.config, waves)
-        n = len(data)
-        for part in range(1, SIM_CHUNKS + 1):
-            if self._abort.wait(SIM_TRANSIENT_S / SIM_CHUNKS):
-                raise ExperimentAborted("Queue aborted by user")
-            received = n * part // SIM_CHUNKS
-            progress(number, received, n)
-            if part < SIM_CHUNKS:
-                live(number, data[:received])
-        return data
 
     def _status(self, text: str) -> None:
         log.info(text)

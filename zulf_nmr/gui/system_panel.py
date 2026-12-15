@@ -13,8 +13,10 @@ from tkinter import messagebox, ttk
 from typing import Callable
 
 from zulf_nmr.core.errors import english_error
+from zulf_nmr.core.mock_device import MockSettings
 from zulf_nmr.experiment.parser import SystemConfig
 from zulf_nmr.gui import theme, user_settings
+from zulf_nmr.gui.tooltip import Tooltip
 from zulf_nmr.version import version_text
 
 _LIMIT_NAMES = {
@@ -23,6 +25,26 @@ _LIMIT_NAMES = {
     "max_awg_sample_rate_hz": ("Max AWG sample rate", "Hz"),
     "motor_timeout_s": ("Motor timeout", "s"),
 }
+
+
+_MOCK_SETTINGS = "mock_device"
+_SAVE_DELAY_MS = 600
+
+_MOCK_FIELDS = (
+    ("lost_reply_pct", "Lost replies", "%", "A reply to a data chunk never arrives: the program waits and asks again."),
+    ("damaged_chunk_pct", "Damaged acquisition chunks", "%",
+     "A chunk of ADC data arrives with a wrong checksum: the program asks for it again."),
+    ("wrong_index_pct", "Acquisition chunks with a wrong index", "%",
+     "A chunk arrives numbered as the next one: the program asks for it again."),
+    ("awg_crc_error_pct", "AWG chunks rejected (err-4)", "%",
+     "The device refuses an AWG chunk for its checksum: the program sends it again."),
+)
+_MOCK_PARAMETERS = (
+    ("latency_ms", "Delay of every reply", "ms", "How long the device takes to answer."),
+    ("chunk_samples", "Samples in a data chunk", "", "The size of the chunks the device gives the ADC data in."),
+    ("max_transient_s", "Longest simulated transient", "s",
+     "A sequence longer than this runs faster than real time in the simulation. 0 = real time."),
+)
 
 
 def open_folder(path: Path) -> None:
@@ -39,9 +61,13 @@ class SystemPanel(ttk.Frame):
     """Read-only view of the system settings, refreshed by show()."""
 
     def __init__(self, parent: tk.Misc, results_dir: Callable[[], Path],
-                 on_load_connection: Callable[[], None]) -> None:
+                 on_load_connection: Callable[[], None], mock: MockSettings) -> None:
         super().__init__(parent, padding=(18, 16, 18, 16))
         self._results_dir = results_dir
+        self._mock = mock
+        self._mock_vars: dict[str, tk.StringVar] = {}
+        self._mock_entries: dict[str, ttk.Entry] = {}
+        self._save_job: str | None = None
         page = theme.ScrollPage(self)
         page.pack(fill="both", expand=True)
         self._page = page
@@ -60,6 +86,7 @@ class SystemPanel(ttk.Frame):
         self._limits = self._section(columns, "Hardware limits (checked in every experiment file)", 1, 0)
         self._durations = self._section(columns, "Event durations used on the timeline", 1, 1)
         self._folders = self._section(columns, "Folders", 2, 0)
+        self._build_mock(self._section(columns, "Mock device (the instrument when SIMULATION is on)", 2, 1))
 
     def _section(self, parent: tk.Misc, title: str, row: int, column: int) -> ttk.Frame:
         card = theme.card(parent, padding=12)
@@ -70,6 +97,61 @@ class SystemPanel(ttk.Frame):
         body = ttk.Frame(card.body, style="Card.TFrame")
         body.pack(side="top", fill="x")
         return body
+
+    def _build_mock(self, body: ttk.Frame) -> None:
+        self._faults = tk.BooleanVar(value=self._mock.faults)
+        faults = ttk.Checkbutton(body, text="Simulate faults of the transmission", variable=self._faults,
+                                 style="Card.TCheckbutton", command=self._mock_changed)
+        faults.pack(side="top", anchor="w")
+        Tooltip(faults, "On: the percentages below are the chance of every fault for every chunk exchanged. "
+                        "Off: the device never fails. Takes effect at once, also while a queue runs.")
+        for name, label, unit, tip in _MOCK_FIELDS + _MOCK_PARAMETERS:
+            self._mock_row(body, name, label, unit, tip)
+        ttk.Label(body, text="The faults concern the data chunks only: AWG upload and ADC acquisition.",
+                  style="Card.TLabel", foreground=theme.MUTED, font=theme.sans(9), wraplength=520,
+                  justify="left").pack(side="top", anchor="w", pady=(6, 0))
+
+    def _mock_row(self, body: ttk.Frame, name: str, label: str, unit: str, tip: str) -> None:
+        row = ttk.Frame(body, style="Card.TFrame")
+        row.pack(side="top", fill="x", pady=2)
+        text = ttk.Label(row, text=label, style="Card.TLabel", foreground=theme.MUTED, font=theme.mono(9), width=38)
+        text.pack(side="left")
+        variable = tk.StringVar(value=f"{getattr(self._mock, name):g}")
+        entry = ttk.Entry(row, textvariable=variable, width=8, font=theme.mono(9))
+        entry.pack(side="left")
+        ttk.Label(row, text=unit, style="Card.TLabel", foreground=theme.MUTED, font=theme.mono(9)).pack(
+            side="left", padx=(6, 0))
+        variable.trace_add("write", lambda *_: self._mock_changed())
+        for widget in (text, entry):
+            Tooltip(widget, tip)
+        self._mock_vars[name], self._mock_entries[name] = variable, entry
+
+    def _mock_changed(self) -> None:
+        """Take the values typed so far that are valid (the others turn red) and save them."""
+        self._mock.faults = self._faults.get()
+        for name, variable in self._mock_vars.items():
+            low, high = MockSettings.LIMITS[name]
+            try:
+                value = float(variable.get().strip().replace(",", "."))
+                valid = low <= value <= high and (name != "chunk_samples" or value == int(value))
+            except ValueError:
+                valid = False
+            if valid:
+                setattr(self._mock, name, type(getattr(self._mock, name))(value))
+            self._mock_entries[name].config(foreground=theme.TEXT if valid else theme.DANGER)
+        if self._save_job is not None:
+            self.after_cancel(self._save_job)
+        self._save_job = self.after(_SAVE_DELAY_MS, self._save_mock)
+
+    def flush(self) -> None:
+        """Save at once what was changed a moment ago (the program is closing)."""
+        if self._save_job is not None:
+            self.after_cancel(self._save_job)
+            self._save_mock()
+
+    def _save_mock(self) -> None:
+        self._save_job = None
+        user_settings.save_section(_MOCK_SETTINGS, self._mock.values())
 
     def _pair(self, parent: ttk.Frame, key: str, value: str, colour: str | None = None) -> None:
         row = ttk.Frame(parent, style="Card.TFrame")

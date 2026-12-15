@@ -44,11 +44,15 @@ class SCPIConnection:
         baudrate: int = 115200,
         timeout_s: float = 2.0,
         on_message: Callable[[Message], None] | None = None,
+        serial_factory: Callable[..., serial.SerialBase] | None = None,
     ) -> None:
+        """serial_factory(port, baudrate=, timeout=, write_timeout=) opens the port instead of
+        pyserial - to put something else (the mock device) at the other end."""
         self.port = port
         self.baudrate = baudrate
         self.timeout_s = timeout_s
         self.on_message = on_message
+        self._serial_factory = serial_factory or serial.serial_for_url
 
         self._serial: serial.SerialBase | None = None
         self._lock = threading.RLock()
@@ -87,7 +91,7 @@ class SCPIConnection:
         if self.is_connected:
             return
         self.close()
-        self._serial = serial.serial_for_url(
+        self._serial = self._serial_factory(
             self.port,
             baudrate=self.baudrate,
             timeout=self._READ_POLL_S,

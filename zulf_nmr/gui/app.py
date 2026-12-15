@@ -22,6 +22,7 @@ from serial.tools import list_ports
 
 from zulf_nmr.core.connection import APP_DIR, DEFAULT_SYSTEM_CONFIG, Message, SCPIConnection
 from zulf_nmr.core.errors import english_error
+from zulf_nmr.core.mock_device import MockSettings
 from zulf_nmr.core.spectrometer import Spectrometer
 from zulf_nmr.experiment.history import HistoryError, load_results
 from zulf_nmr.experiment.parser import (
@@ -60,6 +61,7 @@ _LOG_POLL_MS = 100
 _DRAIN_BUDGET_S = 0.05
 _CLOSE_WAIT_S = 5.0
 _SETTINGS = "main_window"
+_MOCK_SETTINGS = "mock_device"
 _LOGO_PX = 34
 _SIDEBAR_PX = 250
 
@@ -211,8 +213,10 @@ class App(tk.Tk):
         self._review = ReviewPanel(self._content, on_ok=self._review_ok, on_exit=self._review_exit,
                                    on_queue=lambda: self.show_panel("queue"))
         self._results = ResultsPanel(self._content, on_load=self._load_results)
+        self._mock = MockSettings()
+        self._mock.restore(user_settings.load_section(_MOCK_SETTINGS))
         self._system_panel = SystemPanel(self._content, results_dir=self._results_dir,
-                                         on_load_connection=self._load_connection_file)
+                                         on_load_connection=self._load_connection_file, mock=self._mock)
         self._panels = {"console": self._console, "queue": self._queue_panel, "review": self._review,
                         "results": self._results, "awg": None, "sequence": None, "system": self._system_panel}
         for number, (name, _text, _icon) in enumerate(PANELS, start=1):
@@ -652,13 +656,11 @@ class App(tk.Tk):
         simulate = self._simulate.get()
         if not self._queue_accepted or not (simulate or self._is_connected()):
             return
-        spec = None
-        if not simulate:
-            spec = Spectrometer(
-                self._connection,
-                hardware_limits=asdict(self._system.hardware_limits),
-                data_output=self._results_dir(),
-            )
+        spec = self._mock_spectrometer() if simulate else Spectrometer(
+            self._connection,
+            hardware_limits=asdict(self._system.hardware_limits),
+            data_output=self._results_dir(),
+        )
         try:
             self._runner = QueueRunner(
                 spec, self._queue, self._ensure_results_dir(), simulate=simulate,
@@ -669,6 +671,8 @@ class App(tk.Tk):
                 on_live=lambda group, number, data: self._incoming.put(("live", (group, number, data))),
             )
         except (ValueError, OSError) as e:
+            if simulate:
+                spec.close()
             self._log("error", f"Cannot start the queue: {english_error(e)}")
             return
         self._transients_done = 0
@@ -682,6 +686,15 @@ class App(tk.Tk):
         self._update_run_button()
         self._worker = threading.Thread(target=self._run_worker, args=(self._runner,), name="Queue", daemon=True)
         self._worker.start()
+
+    def _mock_spectrometer(self) -> Spectrometer:
+        """The mock device behind the same connection class as the real one."""
+        connection = SCPIConnection(
+            port="MOCK", timeout_s=self._mock.reply_timeout_s(), serial_factory=self._mock.serial_factory())
+        spec = Spectrometer(connection, hardware_limits=asdict(self._system.hardware_limits),
+                            data_output=self._results_dir())
+        spec.connect()
+        return spec
 
     def _abort(self) -> None:
         if self._runner is not None:
@@ -700,6 +713,12 @@ class App(tk.Tk):
         else:
             outcome = f"Queue finished ({len(runner.items)} set(s))"
             self._incoming.put(("info", outcome))
+        if runner.simulate:
+            runner.spec.close()
+            faults = self._mock.take_counts()
+            if faults:
+                self._incoming.put(("info", "Faults made by the mock device: "
+                                    + ", ".join(f"{count} x {kind}" for kind, count in sorted(faults.items()))))
         result = runner.result
         if result is not None:
             self._incoming.put(("info", f"Results in {result.folder}"))
@@ -906,6 +925,7 @@ class App(tk.Tk):
             if self._worker is not None:
                 self._worker.join(timeout=_CLOSE_WAIT_S)
         self._disconnect(quiet=True)
+        self._system_panel.flush()
         self._save_typed()
         self.destroy()
 
