@@ -41,6 +41,7 @@ def current() -> str:
 
 _load()
 
+CHECKBOX_SIZE = 16
 SANS_FAMILIES = ("Segoe UI", "Inter", "Helvetica", "Arial")
 _fonts: dict[str, str] = {"sans": "TkDefaultFont", "mono": "TkFixedFont"}
 
@@ -259,8 +260,8 @@ def _configure_styles(style: ttk.Style) -> None:
         style.configure(f"{prefix}TLabel", background=background, foreground=TEXT)
         style.configure(f"{prefix}TCheckbutton", background=background, foreground=TEXT,
                         indicatorbackground=FIELD, indicatorforeground=ACCENT_TEXT,
-                        upperbordercolor=BORDER, lowerbordercolor=BORDER, padding=(4, 2), indicatormargin=(0, 0, 6, 0),
-                        font=mono(9))
+                        upperbordercolor=BORDER, lowerbordercolor=BORDER, padding=(4, 2), indicatormargin=(0, 0, 8, 0),
+                        indicatorsize=CHECKBOX_SIZE, font=mono(10))
         style.map(f"{prefix}TCheckbutton",
                   background=[("active", background)],
                   indicatorbackground=[("selected", ACCENT), ("active", RAISED)],
