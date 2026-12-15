@@ -29,6 +29,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 $ErrorActionPreference = "Stop"
 
+$exeName = "ZULF-SCPI-$version.$build-windows-x86_64.exe"
+Move-Item -Force "exe\ZULF-SCPI.exe" "exe\$exeName"
+
 foreach ($folder in "config", "data") {
     $source = Join-Path "zulf_nmr" $folder
     Get-ChildItem $source -Recurse -File |
@@ -43,4 +46,4 @@ foreach ($folder in "config", "data") {
             }
         }
 }
-Write-Host "Done: exe\ZULF-SCPI.exe - version $version.$build"
+Write-Host "Done: exe\$exeName"
