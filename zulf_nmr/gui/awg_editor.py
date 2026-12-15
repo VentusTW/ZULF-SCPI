@@ -6,7 +6,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 import numpy as np
@@ -32,6 +32,7 @@ from zulf_nmr.hardware.awg_formula import (
 )
 from zulf_nmr.gui import theme, user_settings
 from zulf_nmr.gui.busy import busy
+from zulf_nmr.gui.compact_toolbar import CompactToolbar
 from zulf_nmr.gui.sweep_values import ValuesEditor
 from zulf_nmr.gui.axis_drag import AxisDrag
 from zulf_nmr.gui.tooltip import Tooltip
@@ -201,14 +202,16 @@ class AwgEditorPanel(ttk.Frame):
         })
 
     def _build_ui(self) -> None:
-        head = theme.card(self, padding=12)
+        head = theme.card(self, padding=6)
         head.pack(side="top", fill="x")
-        theme.heading(head.body, "AWG generator").pack(side="left")
+        theme.heading(head.body, "AWG generator", size=12).pack(side="left")
         self._summary = theme.Badge(head.body, "", theme.MUTED)
         self._summary.pack(side="left", padx=10)
-        ttk.Button(head.body, text="Save…", style="Accent.TButton", command=self._save).pack(side="right")
-        ttk.Button(head.body, text="Fit formulas", command=self._fit).pack(side="right", padx=(0, 6))
-        ttk.Button(head.body, text="Open…", command=self._open).pack(side="right", padx=(0, 6))
+        ttk.Button(head.body, text="Save…", style="Small.Accent.TButton", command=self._save).pack(side="right")
+        ttk.Button(head.body, text="Fit formulas", style="Small.TButton", command=self._fit).pack(
+            side="right", padx=(0, 6))
+        ttk.Button(head.body, text="Open…", style="Small.TButton", command=self._open).pack(
+            side="right", padx=(0, 6))
         self._source_label = ttk.Label(head.body, text="", style="Card.TLabel", foreground=theme.MUTED,
                                        font=theme.mono(9))
         self._source_label.pack(side="right", padx=(0, 12))
@@ -291,7 +294,7 @@ class AwgEditorPanel(ttk.Frame):
                            "only (the ideal curve can be much larger than the samples).")
         self._figure = Figure(figsize=(11, 6), layout="constrained")
         self._canvas = FigureCanvasTkAgg(self._figure, master=preview.body)
-        toolbar = NavigationToolbar2Tk(self._canvas, preview.body, pack_toolbar=False)
+        toolbar = CompactToolbar(self._canvas, preview.body, pack_toolbar=False)
         toolbar.update()
         theme.style_toolbar(toolbar)
         toolbar.pack(side="bottom", fill="x")

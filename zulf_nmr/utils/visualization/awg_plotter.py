@@ -121,7 +121,8 @@ def plot_awg(
         channels.append((ax, steps, smooth, t_ms, values_mA, ideal_ms, ideal_mA, full_scale_mA, awg_end))
         ax.axhline(0, color=plot_style.GUIDE, linewidth=0.8, zorder=0)
         range_name = "LOW" if range_ == AwgRange.LOW else "HIGH"
-        ax.set_ylabel(f"CH{ch} (mA)\n{range_name} ±{full_scale_mA:g}", fontsize=9)
+        ax.set_ylabel(f"CH{ch} (mA)\n{range_name} ±{full_scale_mA:g}", fontsize=9, rotation=0, ha="right",
+                      va="center", labelpad=8)
         ax.grid(linestyle="--", alpha=0.4)
         for side in ("top", "right"):
             ax.spines[side].set_visible(False)

@@ -4,7 +4,7 @@ of every version from 1 again. A version released by hand starts at build 0 (0.7
 the first build of the .exe after it is 1."""
 
 VERSION = "0.7.0"
-BUILD = 3
+BUILD = 4
 BUILT_FOR = "0.7.0"
 
 

@@ -288,6 +288,7 @@ def _configure_styles(style: ttk.Style) -> None:
                   foreground=[("disabled", DIM)])
     style.configure("Key.TButton", padding=(2, 3), font=mono(9))
     style.configure("Small.TButton", padding=(8, 2), font=mono(9))
+    style.configure("Small.Accent.TButton", padding=(8, 2), font=mono(9))
 
     style.configure("TEntry", fieldbackground=FIELD, foreground=TEXT, bordercolor=BORDER,
                     lightcolor=FIELD, darkcolor=FIELD, insertcolor=TEXT, padding=(6, 4))
