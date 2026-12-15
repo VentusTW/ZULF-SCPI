@@ -143,6 +143,7 @@ class App(tk.Tk):
         theme.apply_theme(self, saved_theme if saved_theme in theme.THEMES else "dark")
         self.title("ZULF-SCPI")
         self._set_icon()
+        self._map_wheel_buttons()
         self.geometry("1280x820")
         self.minsize(1040, 660)
         self._maximize()
@@ -814,6 +815,20 @@ class App(tk.Tk):
                 self.attributes("-zoomed", True)
         except tk.TclError:
             self.geometry(f"{self.winfo_screenwidth()}x{self.winfo_screenheight()}+0+0")
+
+    def _map_wheel_buttons(self) -> None:
+        """X11 reports the mouse wheel as buttons 4 and 5: pass it on as <MouseWheel>, which the
+        panels listen to."""
+        if self.tk.call("tk", "windowingsystem") != "x11":
+            return
+        for button, delta in (("<Button-4>", 120), ("<Button-5>", -120)):
+            self.bind_all(button, lambda e, delta=delta: self._wheel_event(e, delta), add="+")
+
+    @staticmethod
+    def _wheel_event(event: tk.Event, delta: int) -> None:
+        if isinstance(event.widget, tk.Misc):
+            event.widget.event_generate("<MouseWheel>", delta=delta, x=event.x, y=event.y,
+                                        rootx=event.x_root, rooty=event.y_root, state=event.state)
 
     def _set_icon(self) -> None:
         """DM Technologies logo instead of Tk's feather, for this and every later window."""
